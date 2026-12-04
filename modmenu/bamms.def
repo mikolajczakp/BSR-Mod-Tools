@@ -1,0 +1,12 @@
+LIBRARY bamms
+EXPORTS
+    bamms_SetEarthDataFunction        @1
+    bamms_GetNumberOfModelDefinitions @2
+    bamms_GetModelDefinitionSize      @3
+    bamms_InitializeModel             @4
+    bamms_InitializeData              @5
+    bamms_CallModel                   @6
+    bamms_GetVarIndex                 @7
+    bamms_Dump                        @8
+    bamms_GetNumberOfStates           @9
+    bamms_GetNumberOfInertiaStates    @10

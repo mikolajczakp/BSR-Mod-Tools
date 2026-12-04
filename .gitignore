@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.spec
+
+# Rust
+/modmenu/target/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Never commit original game files or backups
+*.fsp
+*.fso
+*.fst
+*.fsw
+*.fs3
+*.tga
+*.bin
+*.dll
+*.exe
+!Backup_oem/

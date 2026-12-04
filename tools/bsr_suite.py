@@ -1,0 +1,677 @@
+"""BSR Mod Suite v2.0 — Python GUI for Big Scale Racing modding."""
+
+import ctypes
+from pathlib import Path
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from bsr_crypto import decode_fs3_to_mp3, parse_language_bin
+from bsr_materials import (
+    load_materials,
+    materials_path,
+    restore_materials,
+    save_materials,
+)
+from bsr_patches import (
+    apply_bamms_sqrt_guard,
+    apply_exe_patches,
+    read_status,
+    restore_binaries,
+)
+from bsr_reverse import is_track_reversed, restore_track_meta, reverse_track_meta
+from bsr_physics import (
+    CAR_CLASSES,
+    TRACKS,
+    CarPhysics,
+    bamms_path,
+    load_physics,
+    restore_physics,
+    save_physics,
+)
+
+BG_DARK = "#1c1e26"
+BG_CARD = "#252834"
+FG_TEXT = "#ebedf5"
+FG_MUTED = "#a0a8bd"
+ACCENT = "#3b9eff"
+GREEN = "#27ae60"
+RED = "#c0392b"
+
+
+class BSRModSuite(tk.Tk):
+    def __init__(self, game_root: Path):
+        super().__init__()
+        self.game_root = game_root
+        self.title("BSR Mod Suite v2.2 — Big Scale Racing")
+        self.geometry("700x660")
+        self.resizable(False, False)
+        self.configure(bg=BG_DARK)
+
+        self._setup_style()
+        self._build_ui()
+        self._load_physics_ui()
+        self._load_materials_ui()
+        self._refresh_reverse_ui()
+        self._refresh_patch_status()
+
+    def _setup_style(self):
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure("TNotebook", background=BG_DARK, borderwidth=0)
+        style.configure(
+            "TNotebook.Tab",
+            background=BG_CARD,
+            foreground=FG_TEXT,
+            padding=(14, 7),
+            font=("Segoe UI", 10, "bold"),
+        )
+        style.map("TNotebook.Tab", background=[("selected", ACCENT)], foreground=[("selected", "#ffffff")])
+        style.configure("Card.TFrame", background=BG_CARD)
+        style.configure("TLabel", background=BG_CARD, foreground=FG_TEXT, font=("Segoe UI", 9))
+        style.configure("Muted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=("Segoe UI", 8))
+        style.configure("Val.TLabel", background=BG_CARD, foreground="#78d2ff", font=("Segoe UI", 9, "bold"))
+        style.configure("TCheckbutton", background=BG_CARD, foreground=FG_TEXT, font=("Segoe UI", 9))
+        style.configure("TLabelframe", background=BG_CARD, foreground=FG_TEXT)
+        style.configure("TLabelframe.Label", background=BG_CARD, foreground=ACCENT, font=("Segoe UI", 9, "bold"))
+
+    def _build_ui(self):
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True, padx=12, pady=(12, 6))
+
+        self.tab_phys = ttk.Frame(self.nb, style="Card.TFrame")
+        self.tab_rev = ttk.Frame(self.nb, style="Card.TFrame")
+        self.tab_mat = ttk.Frame(self.nb, style="Card.TFrame")
+        self.tab_patch = ttk.Frame(self.nb, style="Card.TFrame")
+        self.tab_dec = ttk.Frame(self.nb, style="Card.TFrame")
+
+        self.nb.add(self.tab_phys, text="Fizyka Aut")
+        self.nb.add(self.tab_rev, text="Tory Wstecz")
+        self.nb.add(self.tab_mat, text="Nawierzchnie")
+        self.nb.add(self.tab_patch, text="Patche i Limity")
+        self.nb.add(self.tab_dec, text="Dekoder Plików")
+
+        self._build_physics_tab()
+        self._build_reverse_tab()
+        self._build_materials_tab()
+        self._build_patches_tab()
+        self._build_decoder_tab()
+
+        # Bottom bar
+        bottom = tk.Frame(self, bg=BG_DARK)
+        bottom.pack(fill="x", padx=12, pady=(2, 12))
+
+        has_bak = (self.game_root / "!Backup_oem").exists()
+        self.status_var = tk.StringVar(
+            value=f"Gotowy | Kopia zapasowa: {'!Backup_oem (OK)' if has_bak else 'BRAK !Backup_oem!'}"
+        )
+        tk.Label(
+            bottom, textvariable=self.status_var, bg=BG_DARK, fg="#8ce0a0",
+            font=("Segoe UI", 9), anchor="w"
+        ).pack(side="left", fill="x", expand=True)
+
+        tk.Button(
+            bottom, text="Uruchom grę", bg=ACCENT, fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), padx=16, pady=6, command=self._launch_game
+        ).pack(side="right")
+
+    # ---------------- TAB 1: PHYSICS ----------------
+    def _build_physics_tab(self):
+        top = ttk.Frame(self.tab_phys, style="Card.TFrame")
+        top.pack(fill="x", padx=14, pady=(12, 6))
+
+        ttk.Label(top, text="Tor:").pack(side="left")
+        self.track_var = tk.StringVar(value="real80")
+        cmb_t = ttk.Combobox(
+            top, textvariable=self.track_var, state="readonly", width=18,
+            values=TRACKS + ["[WSZYSTKIE TORY]"]
+        )
+        cmb_t.pack(side="left", padx=(6, 16))
+        cmb_t.bind("<<ComboboxSelected>>", lambda _e: self._load_physics_ui())
+
+        ttk.Label(top, text="Klasa:").pack(side="left")
+        self.class_var = tk.StringVar(value="junior_std")
+        cmb_c = ttk.Combobox(
+            top, textvariable=self.class_var, state="readonly", width=18,
+            values=CAR_CLASSES + ["[WSZYSTKIE KLASY]"]
+        )
+        cmb_c.pack(side="left", padx=(6, 14))
+        cmb_c.bind("<<ComboboxSelected>>", lambda _e: self._load_physics_ui())
+
+        tk.Button(
+            top, text="Wczytaj", bg="#3d4254", fg="white", relief="flat",
+            padx=10, pady=3, command=self._load_physics_ui
+        ).pack(side="right")
+
+        sliders_frame = ttk.Frame(self.tab_phys, style="Card.TFrame")
+        sliders_frame.pack(fill="both", expand=True, padx=14, pady=4)
+
+        self.phys_vars: dict[str, tk.DoubleVar] = {}
+        specs = [
+            ("rpm_max",         "Maks. obroty (ENG_RP_MX)",       3000,  30000, 100,  "{:.0f} RPM"),
+            ("torque_max",      "Moment silnika (ENG_TC_MX)",     0.10,  3.00,  0.01, "{:.2f} Nm"),
+            ("mass_car",        "Masa nadwozia (M_CAR)",          2.0,   25.0,  0.1,  "{:.1f} kg"),
+            ("brake_max",       "Siła hamulców (BRAKE_MAX)",      0.5,   5.0,   0.1,  "{:.1f}x"),
+            ("gravity",         "Grawitacja (CGRAV)",             1.0,   25.0,  0.1,  "{:.2f} m/s²"),
+            ("steer_ratio",     "Czułość skrętu (STEER_RAT)",     0.20,  1.00,  0.01, "{:.2f}"),
+            ("front_drive_pct", "Napęd Przód % (0=RWD 50=4x4)",   0,     100,   5,    "{:.0f}%"),
+            ("drag_cw",         "Opór powietrza (CW_CAR)",        0.05,  1.50,  0.01, "{:.2f}"),
+            ("spring_front",    "Sprężyny przód (SPRL_FRONT)",    500,   6000,  50,   "{:.0f}"),
+            ("spring_rear",     "Sprężyny tył (SPRL_REAR)",       500,   6000,  50,   "{:.0f}"),
+        ]
+
+        for row, (key, label, vmin, vmax, res, fmt) in enumerate(specs):
+            ttk.Label(sliders_frame, text=label, width=28).grid(row=row, column=0, sticky="w", pady=3)
+            var = tk.DoubleVar(value=vmin)
+            self.phys_vars[key] = var
+            val_lbl = ttk.Label(sliders_frame, text="", style="Val.TLabel", width=13, anchor="e")
+            val_lbl.grid(row=row, column=2, sticky="e", padx=(8, 0))
+
+            def _make_cb(v=var, lbl=val_lbl, f=fmt):
+                return lambda *_a: lbl.configure(text=f.format(v.get()))
+
+            cb = _make_cb()
+            var.trace_add("write", cb)
+            scale = tk.Scale(
+                sliders_frame, variable=var, from_=vmin, to=vmax, resolution=res,
+                orient="horizontal", length=310, showvalue=False,
+                bg=BG_CARD, fg=FG_TEXT, troughcolor="#3a3f52",
+                activebackground=ACCENT, highlightthickness=0, bd=0,
+            )
+            scale.grid(row=row, column=1, padx=6, pady=2)
+            cb()
+
+        # Presets
+        pre = ttk.Frame(self.tab_phys, style="Card.TFrame")
+        pre.pack(fill="x", padx=14, pady=(6, 4))
+        ttk.Label(pre, text="Presety:").pack(side="left", padx=(0, 8))
+        for name, vals in [
+            ("Rakieta", {"rpm_max": 22000, "torque_max": 1.40, "brake_max": 3.0, "front_drive_pct": 50}),
+            ("Księżyc", {"gravity": 2.0}),
+            ("Drift RWD", {"rpm_max": 18000, "torque_max": 1.15, "front_drive_pct": 0, "steer_ratio": 0.55}),
+            ("F1 Przyklejony", {"gravity": 16.0, "mass_car": 6.5, "brake_max": 3.5, "drag_cw": 0.15}),
+        ]:
+            tk.Button(
+                pre, text=name, bg="#3a4052", fg="white", relief="flat", padx=10, pady=4,
+                command=lambda v=vals, n=name: self._apply_preset(n, v)
+            ).pack(side="left", padx=4)
+
+        # Save / Restore buttons
+        btns = ttk.Frame(self.tab_phys, style="Card.TFrame")
+        btns.pack(fill="x", padx=14, pady=(8, 12))
+        tk.Button(
+            btns, text="Zapisz zmiany fizyki", bg=GREEN, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._save_physics_ui
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            btns, text="Przywróć oryginał z !Backup_oem", bg=RED, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._restore_physics_ui
+        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+
+    def _apply_preset(self, name: str, values: dict[str, float]):
+        for k, v in values.items():
+            self.phys_vars[k].set(v)
+        self.status_var.set(f"Załadowano preset '{name}' — kliknij 'Zapisz zmiany fizyki'.")
+
+    def _load_physics_ui(self):
+        t = self.track_var.get()
+        c = self.class_var.get()
+        if t == "[WSZYSTKIE TORY]":
+            t = "real80"
+        if c == "[WSZYSTKIE KLASY]":
+            c = "junior_std"
+        p = bamms_path(self.game_root, t, c, from_backup=False)
+        if not p.exists():
+            self.status_var.set(f"Brak pliku: {p}")
+            return
+        phys = load_physics(p)
+        for field_name, var in self.phys_vars.items():
+            var.set(getattr(phys, field_name))
+        self.status_var.set(f"Wczytano fizykę: {t} / {c}")
+
+    def _save_physics_ui(self):
+        tracks = TRACKS if self.track_var.get() == "[WSZYSTKIE TORY]" else [self.track_var.get()]
+        classes = CAR_CLASSES if self.class_var.get() == "[WSZYSTKIE KLASY]" else [self.class_var.get()]
+        phys = CarPhysics(**{k: v.get() for k, v in self.phys_vars.items()})
+        count = 0
+        for t in tracks:
+            for c in classes:
+                p = bamms_path(self.game_root, t, c, from_backup=False)
+                if p.exists():
+                    save_physics(p, phys)
+                    count += 1
+        self.status_var.set(f"Zapisano fizykę w {count} pliku/plikach!")
+
+    def _restore_physics_ui(self):
+        tracks = TRACKS if self.track_var.get() == "[WSZYSTKIE TORY]" else [self.track_var.get()]
+        classes = CAR_CLASSES if self.class_var.get() == "[WSZYSTKIE KLASY]" else [self.class_var.get()]
+        count = restore_physics(self.game_root, tracks, classes)
+        self._load_physics_ui()
+        self.status_var.set(f"Przywrócono {count} oryginalnych plików fizyki z !Backup_oem.")
+
+    # ---------------- TAB 2: REVERSE TRACKS ----------------
+    def _build_reverse_tab(self):
+        ttk.Label(
+            self.tab_rev,
+            text="Odwróć kierunek wyścigu (pola startowe 180°, checkpointy, minimapa i linie jazdy AI):",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=14, pady=(14, 8))
+
+        grid_frame = ttk.Frame(self.tab_rev, style="Card.TFrame")
+        grid_frame.pack(fill="both", expand=True, padx=14, pady=4)
+
+        self._rev_track_keys = [
+            ("real80",     "Real80"),
+            ("baanbreker", "BaanBrekers"),
+            ("de_sluis",   "De Sluis"),
+            ("evmc",       "E.V.M.C."),
+            ("KZS",        "KZS"),
+            ("mach",       "Mach"),
+            ("velodrome",  "Velocity (Velodrome)"),
+            ("Zwolle",     "Zwolle"),
+        ]
+        self._rev_status_lbls: dict[str, ttk.Label] = {}
+
+        for row, (key, label) in enumerate(self._rev_track_keys):
+            ttk.Label(grid_frame, text=label, width=22, font=("Segoe UI", 10, "bold")).grid(
+                row=row, column=0, sticky="w", pady=5
+            )
+            st_lbl = ttk.Label(grid_frame, text="Normalny", width=16, anchor="center")
+            st_lbl.grid(row=row, column=1, padx=10)
+            self._rev_status_lbls[key] = st_lbl
+
+            tk.Button(
+                grid_frame, text="Odwróć (Wstecz)", bg=ACCENT, fg="white", relief="flat",
+                padx=12, pady=3, command=lambda k=key: self._set_track_reverse(k, True)
+            ).grid(row=row, column=2, padx=4)
+
+            tk.Button(
+                grid_frame, text="Normalny", bg="#3d4254", fg="white", relief="flat",
+                padx=12, pady=3, command=lambda k=key: self._set_track_reverse(k, False)
+            ).grid(row=row, column=3, padx=4)
+
+        btns = ttk.Frame(self.tab_rev, style="Card.TFrame")
+        btns.pack(fill="x", padx=14, pady=(12, 12))
+        tk.Button(
+            btns, text="Odwróć WSZYSTKIE 8 torów", bg=GREEN, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=lambda: self._set_all_reverse(True)
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            btns, text="Przywróć WSZYSTKIE (Normalne)", bg=RED, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=lambda: self._set_all_reverse(False)
+        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+
+    def _refresh_reverse_ui(self):
+        for key, _label in self._rev_track_keys:
+            rev = is_track_reversed(self.game_root, key)
+            lbl = self._rev_status_lbls[key]
+            lbl.configure(
+                text="WSTECZ (Reverse)" if rev else "Normalny",
+                foreground="#78f0a0" if rev else FG_MUTED,
+            )
+
+    def _set_track_reverse(self, key: str, reverse: bool):
+        src = self.game_root / "!Backup_oem" / "Data" / "Tracks" / f"{key}_meta.fso"
+        dst = self.game_root / "Data" / "Tracks" / f"{key}_meta.fso"
+        try:
+            if reverse:
+                res = reverse_track_meta(src, dst)
+                self.status_var.set(
+                    f"Odwrócono tor {key} ({res['gridpos']} pól, {res['checkpoints']} bramek, {res['ai_lines']} linii AI)!"
+                )
+            else:
+                restore_track_meta(self.game_root, key)
+                self.status_var.set(f"Przywrócono normalny kierunek toru {key}.")
+            self._refresh_reverse_ui()
+        except Exception as e:
+            messagebox.showerror("Błąd", str(e))
+
+    def _set_all_reverse(self, reverse: bool):
+        for key, _ in self._rev_track_keys:
+            self._set_track_reverse(key, reverse)
+        self.status_var.set(
+            "Wszystkie 8 torów ustawione WSTECZ!" if reverse else "Wszystkie 8 torów przywrócone do normy."
+        )
+
+    # ---------------- TAB 3: MATERIALS (Materials.bin) ----------------
+    def _build_materials_tab(self):
+        top = ttk.Frame(self.tab_mat, style="Card.TFrame")
+        top.pack(fill="x", padx=14, pady=(14, 8))
+
+        ttk.Label(top, text="Materiał nawierzchni:").pack(side="left")
+        self.mat_var = tk.StringVar(value="")
+        self.cmb_mat = ttk.Combobox(top, textvariable=self.mat_var, state="readonly", width=28)
+        self.cmb_mat.pack(side="left", padx=(8, 12))
+        self.cmb_mat.bind("<<ComboboxSelected>>", lambda _e: self._select_material_ui())
+
+        ttk.Label(
+            top, text="(np. tarmac, indoor tarmac, velowood, grass)", style="Muted.TLabel"
+        ).pack(side="left")
+
+        sf = ttk.Frame(self.tab_mat, style="Card.TFrame")
+        sf.pack(fill="x", padx=14, pady=6)
+
+        self.mat_vars: dict[str, tk.DoubleVar] = {}
+        mat_specs = [
+            ("grip_mu",      "Przyczepność (mu)",         0.05, 3.00, 0.05, "{:.2f}"),
+            ("friction_b",   "Tarcie główne",             0.05, 2.50, 0.05, "{:.2f}"),
+            ("friction_a",   "Tarcie pomocnicze (mokre)", 0.00, 2.00, 0.05, "{:.2f}"),
+            ("roughness",    "Nierówność / wyboje",       0.00, 12.0, 0.10, "{:.2f}"),
+            ("rolling_drag", "Opór toczenia",             0.001, 0.50, 0.005, "{:.3f}"),
+            ("stiffness",    "Sztywność kolizji",         500,  20000, 250,  "{:.0f}"),
+            ("damping",      "Tłumienie kolizji",         1.0,  150.0, 1.0,  "{:.1f}"),
+        ]
+        for row, (key, label, vmin, vmax, res, fmt) in enumerate(mat_specs):
+            ttk.Label(sf, text=label, width=28).grid(row=row, column=0, sticky="w", pady=5)
+            var = tk.DoubleVar(value=vmin)
+            self.mat_vars[key] = var
+            val_lbl = ttk.Label(sf, text="", style="Val.TLabel", width=12, anchor="e")
+            val_lbl.grid(row=row, column=2, sticky="e", padx=(8, 0))
+
+            def _mk(v=var, lbl=val_lbl, f=fmt):
+                return lambda *_a: lbl.configure(text=f.format(v.get()))
+
+            cb = _mk()
+            var.trace_add("write", cb)
+            tk.Scale(
+                sf, variable=var, from_=vmin, to=vmax, resolution=res,
+                orient="horizontal", length=310, showvalue=False,
+                bg=BG_CARD, fg=FG_TEXT, troughcolor="#3a3f52",
+                activebackground=ACCENT, highlightthickness=0, bd=0,
+            ).grid(row=row, column=1, padx=6, pady=3)
+            cb()
+
+        # Global surface presets
+        pre = ttk.Frame(self.tab_mat, style="Card.TFrame")
+        pre.pack(fill="x", padx=14, pady=(14, 6))
+        ttk.Label(pre, text="Presety dla torów:").pack(side="left", padx=(0, 8))
+        tk.Button(
+            pre, text="Lodowisko (Śliski Asfalt)", bg="#3a4052", fg="white", relief="flat",
+            padx=10, pady=5, command=lambda: self._apply_surface_preset("ice")
+        ).pack(side="left", padx=4)
+        tk.Button(
+            pre, text="Super Klej (2.2x Grip)", bg="#3a4052", fg="white", relief="flat",
+            padx=10, pady=5, command=lambda: self._apply_surface_preset("glue")
+        ).pack(side="left", padx=4)
+        tk.Button(
+            pre, text="Trawa jak Asfalt", bg="#3a4052", fg="white", relief="flat",
+            padx=10, pady=5, command=lambda: self._apply_surface_preset("fastgrass")
+        ).pack(side="left", padx=4)
+
+        btns = ttk.Frame(self.tab_mat, style="Card.TFrame")
+        btns.pack(fill="x", padx=14, pady=(18, 12))
+        tk.Button(
+            btns, text="Zapisz zmiany Materials.bin", bg=GREEN, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._save_material_ui
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            btns, text="Przywróć oryginał Materials.bin", bg=RED, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._restore_materials_ui
+        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+
+    def _load_materials_ui(self):
+        p = materials_path(self.game_root, from_backup=False)
+        if not p.exists():
+            return
+        self._mat_hdr, self._mat_payload, self._mat_items = load_materials(p)
+        names = [f"{m.index:02d}: {m.name}" for m in self._mat_items]
+        self.cmb_mat["values"] = names
+        # Default to 'tarmac' (index 4)
+        default_idx = 4 if len(names) > 4 else 0
+        self.cmb_mat.current(default_idx)
+        self._select_material_ui()
+
+    def _select_material_ui(self):
+        idx = self.cmb_mat.current()
+        if idx < 0 or not hasattr(self, "_mat_items"):
+            return
+        m = self._mat_items[idx]
+        for k, var in self.mat_vars.items():
+            var.set(getattr(m, k))
+
+    def _save_material_ui(self):
+        idx = self.cmb_mat.current()
+        if idx < 0:
+            return
+        m = self._mat_items[idx]
+        for k, var in self.mat_vars.items():
+            setattr(m, k, var.get())
+        save_materials(materials_path(self.game_root), self._mat_hdr, self._mat_payload, self._mat_items)
+        self.status_var.set(f"Zapisano materiał '{m.name}' w Data\\Materials.bin!")
+
+    def _apply_surface_preset(self, mode: str):
+        p = materials_path(self.game_root)
+        if mode == "ice":
+            for m in self._mat_items:
+                if any(k in m.name.lower() for k in ("tarmac", "velowood", "curbe", "concrete", "brick")):
+                    m.grip_mu = 0.20
+                    m.friction_b = 0.25
+                    m.friction_a = 0.15
+            msg = "Zastosowano preset: LODOWISKO (śliski asfalt/tor)!"
+        elif mode == "glue":
+            for m in self._mat_items:
+                if any(k in m.name.lower() for k in ("tarmac", "velowood", "curbe", "concrete")):
+                    m.grip_mu = 2.20
+                    m.friction_b = 1.80
+            msg = "Zastosowano preset: SUPER KLEJ (2.2x przyczepność)!"
+        else:
+            for m in self._mat_items:
+                if "grass" in m.name.lower():
+                    m.grip_mu = 1.0
+                    m.roughness = 0.5
+                    m.rolling_drag = 0.015
+                    m.friction_b = 1.0
+            msg = "Zastosowano preset: Trawa jeździ jak asfalt!"
+        save_materials(p, self._mat_hdr, self._mat_payload, self._mat_items)
+        self._select_material_ui()
+        self.status_var.set(msg)
+
+    def _restore_materials_ui(self):
+        if restore_materials(self.game_root):
+            self._load_materials_ui()
+            self.status_var.set("Przywrócono oryginalny Data\\Materials.bin z !Backup_oem.")
+
+    # ---------------- TAB 3: PATCHES & LIMITS ----------------
+    def _build_patches_tab(self):
+        # Opponents & Race Time
+        grp1 = ttk.LabelFrame(self.tab_patch, text="Limity wyścigu (Big Scale Racing.exe)")
+        grp1.pack(fill="x", padx=14, pady=(14, 8))
+
+        self.opp_var = tk.IntVar(value=19)
+        row1 = ttk.Frame(grp1, style="Card.TFrame")
+        row1.pack(fill="x", padx=10, pady=(10, 4))
+        ttk.Label(row1, text="Maks. przeciwników AI (Single Race):", width=32).pack(side="left")
+        self.opp_lbl = ttk.Label(row1, text="19 AI (20 aut)", style="Val.TLabel", width=15, anchor="e")
+        self.opp_lbl.pack(side="right")
+        tk.Scale(
+            row1, variable=self.opp_var, from_=7, to=23, orient="horizontal", length=210,
+            showvalue=False, bg=BG_CARD, fg=FG_TEXT, troughcolor="#3a3f52",
+            activebackground=ACCENT, highlightthickness=0, bd=0,
+            command=lambda v: self.opp_lbl.configure(text=f"{int(float(v))} AI ({int(float(v))+1} aut)")
+        ).pack(side="right", padx=8)
+
+        ttk.Label(
+            grp1,
+            text="Odblokowuje domyślny limit bez wpisywania 'morecars' + instaluje tablicę pozycji HUD na 32 auta.",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=10, pady=(0, 8))
+
+        self.mins_var = tk.IntVar(value=20)
+        row2 = ttk.Frame(grp1, style="Card.TFrame")
+        row2.pack(fill="x", padx=10, pady=(6, 4))
+        ttk.Label(row2, text="Czas dla opcji '20 MINS' (wyścig długi):", width=32).pack(side="left")
+        self.mins_lbl = ttk.Label(row2, text="20 min", style="Val.TLabel", width=15, anchor="e")
+        self.mins_lbl.pack(side="right")
+        tk.Scale(
+            row2, variable=self.mins_var, from_=10, to=120, resolution=5, orient="horizontal", length=210,
+            showvalue=False, bg=BG_CARD, fg=FG_TEXT, troughcolor="#3a3f52",
+            activebackground=ACCENT, highlightthickness=0, bd=0,
+            command=lambda v: self.mins_lbl.configure(text=f"{int(float(v))} min")
+        ).pack(side="right", padx=8)
+
+        ttk.Label(
+            grp1,
+            text="Wybierz '20 MINS' w menu gry — faktyczny czas wyścigu wyniesie ustawioną tu liczbę minut (np. 60 min).",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=10, pady=(0, 10))
+
+        # Bamms.dll guard
+        grp2 = ttk.LabelFrame(self.tab_patch, text="Stabilność silnika fizyki (bamms.dll)")
+        grp2.pack(fill="x", padx=14, pady=8)
+
+        self.sqrt_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            grp2, text="Ochrona przed crashem 'M6201: MATH - sqrt: DOMAIN error' (zalecane!)",
+            variable=self.sqrt_var
+        ).pack(anchor="w", padx=10, pady=(10, 4))
+        ttk.Label(
+            grp2,
+            text="Zamienia ujemny argument pierwiastka (np. przy resecie AI w belę siana) na 0.0 zamiast wywalać grę.",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=10, pady=(0, 10))
+
+        # Live status
+        grp3 = ttk.LabelFrame(self.tab_patch, text="Aktualny stan plików binarnych")
+        grp3.pack(fill="x", padx=14, pady=8)
+        self.patch_status_var = tk.StringVar(value="")
+        ttk.Label(grp3, textvariable=self.patch_status_var, foreground="#e0e696").pack(
+            anchor="w", padx=10, pady=10
+        )
+
+        # Action buttons
+        btns = ttk.Frame(self.tab_patch, style="Card.TFrame")
+        btns.pack(fill="x", padx=14, pady=(14, 12))
+        tk.Button(
+            btns, text="Zastosuj patche EXE i bamms.dll", bg=GREEN, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._apply_patches_ui
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            btns, text="Przywróć oryginał EXE i bamms.dll", bg=RED, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._restore_binaries_ui
+        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+
+    def _refresh_patch_status(self):
+        try:
+            st = read_status(self.game_root)
+            self.opp_var.set(max(7, min(23, st.default_max_opp)))
+            self.opp_lbl.configure(text=f"{st.default_max_opp} AI ({st.default_max_opp + 1} aut)")
+            self.mins_var.set(max(10, min(120, st.endurance_minutes)))
+            self.mins_lbl.configure(text=f"{st.endurance_minutes} min")
+            self.sqrt_var.set(st.bamms_sqrt_guard)
+            self.patch_status_var.set(
+                f"EXE: Limit AI = {st.default_max_opp} (morecars: {st.morecars_max_opp}) | "
+                f"Tablica HUD: {'32 auta (OK)' if st.hud_32_cars else 'Oryginał (12 aut)'} | "
+                f"Slot '20 MINS' = {st.endurance_minutes} min\n"
+                f"bamms.dll: Ochrona sqrt DOMAIN error = {'WŁĄCZONA' if st.bamms_sqrt_guard else 'Wyłączona (oryginał)'}"
+            )
+        except Exception as e:
+            self.patch_status_var.set(f"Nie udało się odczytać stanu: {e}")
+
+    def _apply_patches_ui(self):
+        try:
+            apply_exe_patches(self.game_root, self.opp_var.get(), self.mins_var.get())
+            apply_bamms_sqrt_guard(self.game_root, self.sqrt_var.get())
+            self._refresh_patch_status()
+            self.status_var.set("Patche EXE i bamms.dll zapisane pomyślnie!")
+        except PermissionError:
+            messagebox.showerror("Plik zablokowany", "Najpierw zamknij grę Big Scale Racing.exe!")
+        except Exception as e:
+            messagebox.showerror("Błąd", str(e))
+
+    def _restore_binaries_ui(self):
+        try:
+            restore_binaries(self.game_root)
+            self._refresh_patch_status()
+            self.status_var.set("Przywrócono oryginalne Big Scale Racing.exe i bamms.dll z !Backup_oem.")
+        except PermissionError:
+            messagebox.showerror("Plik zablokowany", "Najpierw zamknij grę Big Scale Racing.exe!")
+
+    # ---------------- TAB 3: FILE DECODER ----------------
+    def _build_decoder_tab(self):
+        grp_m = ttk.LabelFrame(self.tab_dec, text="Muzyka (.fs3 → .mp3)")
+        grp_m.pack(fill="x", padx=14, pady=(14, 10))
+        ttk.Label(
+            grp_m,
+            text="Rozkoduj dowolny plik muzyczny .fs3 z folderu Data\\Music do standardowego MP3.",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=10, pady=(8, 6))
+        tk.Button(
+            grp_m, text="Wybierz plik .fs3 i zapisz jako .mp3", bg=ACCENT, fg="white",
+            relief="flat", padx=14, pady=6, command=self._decode_fs3_ui
+        ).pack(anchor="w", padx=10, pady=(0, 10))
+
+        grp_l = ttk.LabelFrame(self.tab_dec, text="Pliki językowe (Data\\Languages\\*.bin → .txt)")
+        grp_l.pack(fill="x", padx=14, pady=10)
+        ttk.Label(
+            grp_l,
+            text="Wyeksportuj wszystkie napisy gry (np. Polish.bin lub English.bin) do czytelnego pliku tekstowego.",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=10, pady=(8, 6))
+        tk.Button(
+            grp_l, text="Eksportuj plik językowy .bin do .txt", bg=ACCENT, fg="white",
+            relief="flat", padx=14, pady=6, command=self._decode_lang_ui
+        ).pack(anchor="w", padx=10, pady=(0, 10))
+
+    def _decode_fs3_ui(self):
+        src = filedialog.askopenfilename(
+            title="Wybierz plik .fs3",
+            initialdir=str(self.game_root / "Data" / "Music"),
+            filetypes=[("BSR Music (*.fs3)", "*.fs3")],
+        )
+        if not src:
+            return
+        src_p = Path(src)
+        dst = filedialog.asksaveasfilename(
+            title="Zapisz jako MP3",
+            initialfile=src_p.with_suffix(".mp3").name,
+            defaultextension=".mp3",
+            filetypes=[("MP3 Audio (*.mp3)", "*.mp3")],
+        )
+        if not dst:
+            return
+        decode_fs3_to_mp3(src_p, Path(dst))
+        self.status_var.set(f"Rozkodowano {src_p.name} → {Path(dst).name}")
+
+    def _decode_lang_ui(self):
+        src = filedialog.askopenfilename(
+            title="Wybierz plik językowy .bin",
+            initialdir=str(self.game_root / "Data" / "Languages"),
+            filetypes=[("BSR Language (*.bin)", "*.bin")],
+        )
+        if not src:
+            return
+        src_p = Path(src)
+        entries = parse_language_bin(src_p)
+        dst = filedialog.asksaveasfilename(
+            title="Zapisz eksport jako .txt",
+            initialfile=src_p.with_suffix(".txt").name,
+            defaultextension=".txt",
+            filetypes=[("Text file (*.txt)", "*.txt")],
+        )
+        if not dst:
+            return
+        lines = [f"[{sid:04d}] {key} = {val}" for sid, key, val in entries]
+        Path(dst).write_text("\n".join(lines), encoding="utf-8")
+        self.status_var.set(f"Wyeksportowano {len(entries)} napisów z {src_p.name}!")
+
+    def _launch_game(self):
+        exe = self.game_root / "Big Scale Racing.exe"
+        if not exe.exists():
+            messagebox.showerror("Brak pliku", f"Nie znaleziono:\n{exe}")
+            return
+        try:
+            res = ctypes.windll.shell32.ShellExecuteW(
+                None, "open", str(exe), None, str(self.game_root), 1
+            )
+            if res <= 32:
+                messagebox.showerror("Błąd uruchamiania", f"ShellExecuteW zwrócił kod błędu: {res}")
+            else:
+                self.status_var.set("Uruchomiono Big Scale Racing.exe")
+        except Exception as e:
+            messagebox.showerror("Błąd uruchamiania", str(e))
+
+
+if __name__ == "__main__":
+    # Game root is parent of BSR_ModTools/
+    root_dir = Path(__file__).resolve().parents[2]
+    app = BSRModSuite(root_dir)
+    app.mainloop()

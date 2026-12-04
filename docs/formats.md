@@ -1,0 +1,50 @@
+# Big Scale Racing (v1.11 B) — Reverse Engineering & File Format Reference
+
+## 1. File Formats & XOR Encryption
+Repeating 16-byte XOR key used by `.fs3`, `Data\Languages\*.bin`, `Data\Tracks\*.bin`, `Data\weather*.bin`, `Data\class_AI_*.bin`, and `Data\Materials.bin` (starting at byte offset 12):
+
+```
+47 C3 F5 12 38 E9 B5 91 25 63 06 D9 AA 6F 3A 73
+```
+
+| Extension | Format | Notes |
+| :--- | :--- | :--- |
+| `.tga` | Standard Targa image | Unencrypted (car skins, wheels, SkinEditor) |
+| `.fsw` | Standard RIFF WAVE (`.wav`) | Unencrypted, renamed extension |
+| `.fs3` | MP3 audio | XOR-encrypted with 16-byte key from offset `0` |
+| `.fsp` | Custom texture | 20-byte header (`width`, `height`, `fmt`, `flags`, `payloadSize`) + compressed pixel payload |
+| `.fso` | 3D scene/mesh | Header `FSO_Database` |
+| `.fsm` | Material table | Header `FSO_Mattable` |
+| `.fst` | Track terrain | Header `FST_Terrain` |
+| `Materials.bin` | Surface physics | 12-byte unencrypted header (3 floats: `0.033, 0.075, 1.0`), then XOR-encrypted from offset `12` |
+| `Languages\*.bin` | Localization strings | XOR from offset `0`: `uint32 count`, then `[uint32 id][key\0][val\0]` |
+
+---
+
+## 2. Car Physics (`bamms.dll` & `Data\Cars\<track>\bamms_*.bin`)
+`bamms.dll` is a 32-bit Fortran/C++ multibody vehicle dynamics simulator exporting `bamms_GetVarIndex(int modelId, const char* varName)` (1-based Fortran index).
+
+- **Model 1 (`bamms_*_mid.bin`)**: `1,963` doubles (`15,704` bytes)
+- **Model 2 (`bamms_*_high.bin`)**: `2,743` doubles (`21,944` bytes) — unencrypted array of IEEE-754 64-bit `double`s
+
+Key offsets in `bamms_*_high.bin`:
+- `0x0238`: `CGRAV` (Z-axis gravity, default `9.80766`)
+- `0x04D8`: `M_CAR` (chassis mass in kg)
+- `0x0580`: `M_TOTAL` (total mass in kg)
+- `0x0630` / `0x0660`: `SPRL_FRONT` / `SPRL_REAR` (spring stiffness)
+- `0x0640` / `0x0670`: `DMPI_FRONT` / `DMPI_REAR` (damper compression)
+- `0x0888`: `STEER_RAT` (steering ratio)
+- `0x1820` & `0x1CB0`: `ENG_TC_MX` (max engine torque + pre-initialized runtime copy)
+- `0x1828` & `0x1CA8`: `ENG_RP_MX` (max engine RPM + pre-initialized runtime copy)
+- `0x18C8` / `0x18E0`: `ENG_PW_RR` / `ENG_PW_FR` (rear/front drivetrain torque split)
+- `0x1DF8`: `BRAKE_MAX` (max brake force)
+- `0x1E50`: `CW_CAR` (aerodynamic drag coefficient)
+
+---
+
+## 3. Executable & DLL Patch Offsets (`Big Scale Racing.exe` v1.11 B, ImageBase `0x00400000`)
+- **`0x31DC8`**: Single Race default max opponents spinner (`0x07` = 7 AI / 8 cars)
+- **`0x3DED5`**: `morecars` cheat max opponents (`0x0A` = 10 AI / 11 cars)
+- **`0x37074`**: Race length `"20 MINS"` duration in minutes (`uint32`, default `20`)
+- **`0x5948A` & `0x594CD`**: References to HUD position string pointer table (`0x004DE4D8`, originally only 12 entries `"1"`..`"12"`, causing `0xc0000005` crash at `0x0047AACB` on 13+ cars). Relocated to `.rdata` cave at `0x004D4C00` (`0xD4C00`) with 33 entries (`""`, `"1"`..`"32"`).
+- **`bamms.dll` `0x91D80`**: Fortran `sqrt` domain-error branch (`DB 2D 80 DE 10 10` → `D9 EE 5A C3 90 90`, returning `0.0` instead of crashing with `run-time error M6201: MATH - sqrt: DOMAIN error`).
