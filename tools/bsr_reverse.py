@@ -66,18 +66,18 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
     buf = bytearray(src_path.read_bytes())
     nodes, meshes = _parse_meta_fso(bytes(buf))
 
-    grid_count = 0
+    grid_slots: list[tuple[int, int, int]] = []  # (grid_num, v_start, nv)
     ai_count = 0
     checkpoints: list[tuple[int, int, int]] = []  # (cp_num, v_start, nv)
 
     for (node_off, name), (v_start, nv) in zip(nodes, meshes):
         low = name.lower()
 
-        # 1. Starting grid positions -> flip 6-vertex segment (180 deg!)
+        # 1. Starting grid positions -> collect to flip 180 deg and reverse order of 01..08
         if "gridpos" in low:
-            verts = _flip_segment(_read_verts(buf, v_start, nv))
-            _write_verts(buf, v_start, verts)
-            grid_count += 1
+            m_num = re.search(r"gridpos(\d+)", low)
+            if m_num:
+                grid_slots.append((int(m_num.group(1)), v_start, nv))
 
         # 2. Regular lap checkpoints -> collect for order reversal + flip normal
         #    (skip Bonus/Prize checkpoints ending with 'p', e.g. m_meta_checkpoint12P!)
@@ -104,20 +104,31 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
 
     # Reverse checkpoint 01's vertices in-place (keeps start/finish line, flips direction)
     # and swap vertices of checkpoint 02..N in reverse order (also flipping each!)
-    # Reverse ALL regular lap checkpoints [cp01..cpN] -> [cpN..cp01] and flip each normal!
-    # That places NEW cp01 (start/finish) right in front of the reversed starting grid
-    # and makes the minimap dots blink in exact reverse order!
+    # Flip all gridpos 180 deg AND reverse order of main grid 01..08
+    # so Pole Position (01) is at the front of the reversed straight and player starts at the back!
+    grid_slots.sort(key=lambda x: x[0])
+    flipped_grid = [_flip_segment(_read_verts(buf, vs, nv)) for _, vs, nv in grid_slots]
+    if len(flipped_grid) >= 8:
+        flipped_grid[:8] = list(reversed(flipped_grid[:8]))
+    for (_, vs, nv), vv in zip(grid_slots, flipped_grid):
+        if len(vv) == nv:
+            _write_verts(buf, vs, vv)
+
+    # Reverse ALL regular lap checkpoints [cp01..cpN] -> [cpN..cp01], flip each normal,
+    # and shift start/finish line 2 checkpoints further ahead along the reverse track!
     checkpoints.sort(key=lambda x: x[0])
     if checkpoints:
         flipped = [_flip_segment(_read_verts(buf, vs, nv)) for _, vs, nv in checkpoints]
         flipped.reverse()
+        if len(flipped) > 2:
+            flipped = flipped[2:] + flipped[:2]
         for (_, vs, nv), vv in zip(checkpoints, flipped):
             if len(vv) == nv:
                 _write_verts(buf, vs, vv)
 
     dst_path.write_bytes(buf)
     return {
-        "gridpos": grid_count,
+        "gridpos": len(grid_slots),
         "checkpoints": len(checkpoints),
         "ai_lines": ai_count,
     }
