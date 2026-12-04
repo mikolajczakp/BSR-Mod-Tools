@@ -19,6 +19,7 @@ from bsr_patches import (
     restore_binaries,
 )
 from bsr_reverse import is_track_reversed, restore_track_meta, reverse_track_meta
+from bsr_track_editor import TrackEditorWindow
 from bsr_physics import (
     CAR_CLASSES,
     TRACKS,
@@ -42,7 +43,7 @@ class BSRModSuite(tk.Tk):
     def __init__(self, game_root: Path):
         super().__init__()
         self.game_root = game_root
-        self.title("BSR Mod Suite v2.2 — Big Scale Racing")
+        self.title("BSR Mod Suite v2.3 — Big Scale Racing")
         self.geometry("700x660")
         self.resizable(False, False)
         self.configure(bg=BG_DARK)
@@ -299,6 +300,12 @@ class BSRModSuite(tk.Tk):
             btns, text="Przywróć WSZYSTKIE (Normalne)", bg=RED, fg="white", relief="flat",
             font=("Segoe UI", 10, "bold"), pady=8, command=lambda: self._set_all_reverse(False)
         ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+
+        tk.Button(
+            self.tab_rev, text="Otwórz Wizualny Edytor 2D Pól Startowych (Auto-Siatka F1)",
+            bg="#8e44ad", fg="white", relief="flat", font=("Segoe UI", 10, "bold"), pady=8,
+            command=lambda: TrackEditorWindow(self, self.game_root, "real80")
+        ).pack(fill="x", padx=14, pady=(0, 12))
 
     def _refresh_reverse_ui(self):
         for key, _label in self._rev_track_keys:
