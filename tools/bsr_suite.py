@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from bsr_crypto import decode_fs3_to_mp3, parse_language_bin
+from bsr_fsp import decode_fsp_to_rgba, fsp_to_tga, rgba_to_ppm, tga_to_fsp
 from bsr_materials import (
     load_materials,
     materials_path,
@@ -43,7 +44,7 @@ class BSRModSuite(tk.Tk):
     def __init__(self, game_root: Path):
         super().__init__()
         self.game_root = game_root
-        self.title("BSR Mod Suite v2.3 — Big Scale Racing")
+        self.title("BSR Mod Suite v2.4 — Big Scale Racing")
         self.geometry("700x660")
         self.resizable(False, False)
         self.configure(bg=BG_DARK)
@@ -592,10 +593,37 @@ class BSRModSuite(tk.Tk):
         except PermissionError:
             messagebox.showerror("Plik zablokowany", "Najpierw zamknij grę Big Scale Racing.exe!")
 
-    # ---------------- TAB 3: FILE DECODER ----------------
+    # ---------------- TAB 5: FILE DECODER & .FSP TEXTURES ----------------
     def _build_decoder_tab(self):
+        grp_fsp = ttk.LabelFrame(self.tab_dec, text="Tekstury gry (.fsp ↔ .tga) + Podgląd")
+        grp_fsp.pack(fill="x", padx=14, pady=(14, 10))
+
+        fsp_top = ttk.Frame(grp_fsp, style="Card.TFrame")
+        fsp_top.pack(fill="x", padx=10, pady=(8, 6))
+
+        btn_col = ttk.Frame(fsp_top, style="Card.TFrame")
+        btn_col.pack(side="left", fill="y", padx=(0, 14))
+
+        tk.Button(
+            btn_col, text="Podgląd i Eksport .fsp → .tga", bg=ACCENT, fg="white",
+            relief="flat", padx=12, pady=6, width=26, command=self._export_fsp_ui
+        ).pack(anchor="w", pady=4)
+        tk.Button(
+            btn_col, text="Importuj edytowane .tga → .fsp", bg=GREEN, fg="white",
+            relief="flat", padx=12, pady=6, width=26, command=self._import_tga_ui
+        ).pack(anchor="w", pady=4)
+        self.fsp_info_var = tk.StringVar(value="Wybierz teksturę z Data\\Maps_high\\...")
+        ttk.Label(btn_col, textvariable=self.fsp_info_var, style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+
+        self.fsp_preview_lbl = tk.Label(
+            fsp_top, text="Podgląd .fsp", bg="#14161e", fg=FG_MUTED,
+            width=26, height=9, relief="solid", bd=1
+        )
+        self.fsp_preview_lbl.pack(side="right", padx=4, pady=4)
+        self._fsp_photo = None
+
         grp_m = ttk.LabelFrame(self.tab_dec, text="Muzyka (.fs3 → .mp3)")
-        grp_m.pack(fill="x", padx=14, pady=(14, 10))
+        grp_m.pack(fill="x", padx=14, pady=8)
         ttk.Label(
             grp_m,
             text="Rozkoduj dowolny plik muzyczny .fs3 z folderu Data\\Music do standardowego MP3.",
@@ -607,7 +635,7 @@ class BSRModSuite(tk.Tk):
         ).pack(anchor="w", padx=10, pady=(0, 10))
 
         grp_l = ttk.LabelFrame(self.tab_dec, text="Pliki językowe (Data\\Languages\\*.bin → .txt)")
-        grp_l.pack(fill="x", padx=14, pady=10)
+        grp_l.pack(fill="x", padx=14, pady=8)
         ttk.Label(
             grp_l,
             text="Wyeksportuj wszystkie napisy gry (np. Polish.bin lub English.bin) do czytelnego pliku tekstowego.",
@@ -617,6 +645,62 @@ class BSRModSuite(tk.Tk):
             grp_l, text="Eksportuj plik językowy .bin do .txt", bg=ACCENT, fg="white",
             relief="flat", padx=14, pady=6, command=self._decode_lang_ui
         ).pack(anchor="w", padx=10, pady=(0, 10))
+
+    def _export_fsp_ui(self):
+        src = filedialog.askopenfilename(
+            title="Wybierz teksturę .fsp",
+            initialdir=str(self.game_root / "Data" / "Maps_high"),
+            filetypes=[("BSR Texture (*.fsp)", "*.fsp")],
+        )
+        if not src:
+            return
+        src_p = Path(src)
+        try:
+            w, h, fmt, rgba = decode_fsp_to_rgba(src_p)
+            ppm = rgba_to_ppm(w, h, rgba)
+            img = tk.PhotoImage(data=ppm)
+            # Subsample if larger than 180px for crisp thumbnail preview
+            step = max(1, max(w, h) // 160)
+            if step > 1:
+                img = img.subsample(step, step)
+            self._fsp_photo = img
+            self.fsp_preview_lbl.configure(image=img, text="", width=img.width(), height=img.height())
+            self.fsp_info_var.set(f"{src_p.name}: {w}x{h} (fmt={fmt})")
+
+            dst = filedialog.asksaveasfilename(
+                title="Zapisz jako .tga",
+                initialfile=src_p.with_suffix(".tga").name,
+                defaultextension=".tga",
+                filetypes=[("Targa Image (*.tga)", "*.tga")],
+            )
+            if dst:
+                fsp_to_tga(src_p, Path(dst))
+                self.status_var.set(f"Wyeksportowano {src_p.name} ({w}x{h}) → {Path(dst).name}")
+        except Exception as e:
+            messagebox.showerror("Błąd .fsp", str(e))
+
+    def _import_tga_ui(self):
+        src = filedialog.askopenfilename(
+            title="Wybierz edytowany plik .tga (24/32-bit)",
+            filetypes=[("Targa Image (*.tga)", "*.tga")],
+        )
+        if not src:
+            return
+        src_p = Path(src)
+        dst = filedialog.asksaveasfilename(
+            title="Zapisz jako teksturę gry .fsp",
+            initialdir=str(self.game_root / "Data" / "Maps_high"),
+            initialfile=src_p.with_suffix(".fsp").name,
+            defaultextension=".fsp",
+            filetypes=[("BSR Texture (*.fsp)", "*.fsp")],
+        )
+        if not dst:
+            return
+        try:
+            w, h, fmt = tga_to_fsp(src_p, Path(dst))
+            self.status_var.set(f"Zaimportowano {src_p.name} → {Path(dst).name} ({w}x{h}, fmt={fmt})!")
+        except Exception as e:
+            messagebox.showerror("Błąd importu .tga", str(e))
 
     def _decode_fs3_ui(self):
         src = filedialog.askopenfilename(
