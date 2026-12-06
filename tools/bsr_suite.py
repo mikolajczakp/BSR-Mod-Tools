@@ -44,8 +44,8 @@ class BSRModSuite(tk.Tk):
     def __init__(self, game_root: Path):
         super().__init__()
         self.game_root = game_root
-        self.title("BSR Mod Suite v2.4 — Big Scale Racing")
-        self.geometry("700x660")
+        self.title("BSR Mod Suite v2.5 — Big Scale Racing")
+        self.geometry("740x680")
         self.resizable(False, False)
         self.configure(bg=BG_DARK)
 
@@ -55,6 +55,7 @@ class BSRModSuite(tk.Tk):
         self._load_materials_ui()
         self._refresh_reverse_ui()
         self._refresh_patch_status()
+        self._load_fsp_folder()
 
     def _setup_style(self):
         style = ttk.Style(self)
@@ -595,112 +596,217 @@ class BSRModSuite(tk.Tk):
 
     # ---------------- TAB 5: FILE DECODER & .FSP TEXTURES ----------------
     def _build_decoder_tab(self):
-        grp_fsp = ttk.LabelFrame(self.tab_dec, text="Tekstury gry (.fsp ↔ .tga) + Podgląd")
-        grp_fsp.pack(fill="x", padx=14, pady=(14, 10))
+        grp_fsp = ttk.LabelFrame(self.tab_dec, text="Przeglądarka tekstur (.fsp ↔ .tga)")
+        grp_fsp.pack(fill="x", padx=14, pady=(12, 8))
 
-        fsp_top = ttk.Frame(grp_fsp, style="Card.TFrame")
-        fsp_top.pack(fill="x", padx=10, pady=(8, 6))
+        # Folder selector row
+        frow = ttk.Frame(grp_fsp, style="Card.TFrame")
+        frow.pack(fill="x", padx=10, pady=(8, 4))
+        ttk.Label(frow, text="Folder:").pack(side="left")
 
-        btn_col = ttk.Frame(fsp_top, style="Card.TFrame")
-        btn_col.pack(side="left", fill="y", padx=(0, 14))
+        maps_high = self.game_root / "Data" / "Maps_high"
+        folder_choices = ["Maps_high (główne)"]
+        if maps_high.exists():
+            for sub in sorted(p.name for p in maps_high.iterdir() if p.is_dir()):
+                folder_choices.append(f"Maps_high\\{sub}")
 
+        self.fsp_folder_var = tk.StringVar(value=folder_choices[0])
+        self.cmb_fsp_folder = ttk.Combobox(
+            frow, textvariable=self.fsp_folder_var, state="readonly", width=26, values=folder_choices
+        )
+        self.cmb_fsp_folder.pack(side="left", padx=(6, 12))
+        self.cmb_fsp_folder.bind("<<ComboboxSelected>>", lambda _e: self._load_fsp_folder())
+
+        self.fsp_counter_var = tk.StringVar(value="0 / 0")
+        ttk.Label(frow, textvariable=self.fsp_counter_var, style="Val.TLabel").pack(side="right")
+
+        # Main preview + navigation row
+        fsp_mid = ttk.Frame(grp_fsp, style="Card.TFrame")
+        fsp_mid.pack(fill="x", padx=10, pady=4)
+
+        left_col = ttk.Frame(fsp_mid, style="Card.TFrame")
+        left_col.pack(side="left", fill="both", expand=True, padx=(0, 12))
+
+        nav_row = ttk.Frame(left_col, style="Card.TFrame")
+        nav_row.pack(fill="x", pady=(2, 8))
         tk.Button(
-            btn_col, text="Podgląd i Eksport .fsp → .tga", bg=ACCENT, fg="white",
-            relief="flat", padx=12, pady=6, width=26, command=self._export_fsp_ui
-        ).pack(anchor="w", pady=4)
+            nav_row, text="◀ Poprzedni", bg="#3d4254", fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), padx=14, pady=5, command=lambda: self._step_fsp(-1)
+        ).pack(side="left", padx=(0, 6))
         tk.Button(
-            btn_col, text="Importuj edytowane .tga → .fsp", bg=GREEN, fg="white",
-            relief="flat", padx=12, pady=6, width=26, command=self._import_tga_ui
-        ).pack(anchor="w", pady=4)
-        self.fsp_info_var = tk.StringVar(value="Wybierz teksturę z Data\\Maps_high\\...")
-        ttk.Label(btn_col, textvariable=self.fsp_info_var, style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+            nav_row, text="Następny ▶", bg="#3d4254", fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), padx=14, pady=5, command=lambda: self._step_fsp(1)
+        ).pack(side="left")
+
+        self.fsp_source_var = tk.StringVar(value="Źródło: —")
+        ttk.Label(left_col, textvariable=self.fsp_source_var, style="Val.TLabel").pack(anchor="w")
+
+        self.fsp_path_var = tk.StringVar(value="Ścieżka: —")
+        ttk.Label(left_col, textvariable=self.fsp_path_var, style="Muted.TLabel", wraplength=390).pack(
+            anchor="w", pady=(2, 2)
+        )
+
+        self.fsp_info_var = tk.StringVar(value="Wymiary: —")
+        ttk.Label(left_col, textvariable=self.fsp_info_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
+
+        act_row = ttk.Frame(left_col, style="Card.TFrame")
+        act_row.pack(fill="x", pady=(2, 4))
+        tk.Button(
+            act_row, text="Eksportuj .tga", bg=ACCENT, fg="white", relief="flat",
+            padx=10, pady=5, command=self._export_current_fsp
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            act_row, text="Podmień z .tga", bg=GREEN, fg="white", relief="flat",
+            padx=10, pady=5, command=self._import_tga_to_current_fsp
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            act_row, text="Przywróć oryg.", bg=RED, fg="white", relief="flat",
+            padx=10, pady=5, command=self._restore_current_fsp
+        ).pack(side="left")
 
         self.fsp_preview_lbl = tk.Label(
-            fsp_top, text="Podgląd .fsp", bg="#14161e", fg=FG_MUTED,
-            width=26, height=9, relief="solid", bd=1
+            fsp_mid, text="Podgląd .fsp", bg="#14161e", fg=FG_MUTED,
+            width=190, height=160, relief="solid", bd=1
         )
         self.fsp_preview_lbl.pack(side="right", padx=4, pady=4)
         self._fsp_photo = None
+        self._fsp_files: list[Path] = []
+        self._fsp_idx: int = 0
 
         grp_m = ttk.LabelFrame(self.tab_dec, text="Muzyka (.fs3 → .mp3)")
-        grp_m.pack(fill="x", padx=14, pady=8)
+        grp_m.pack(fill="x", padx=14, pady=6)
         ttk.Label(
             grp_m,
             text="Rozkoduj dowolny plik muzyczny .fs3 z folderu Data\\Music do standardowego MP3.",
             style="Muted.TLabel"
-        ).pack(anchor="w", padx=10, pady=(8, 6))
+        ).pack(anchor="w", padx=10, pady=(6, 4))
         tk.Button(
             grp_m, text="Wybierz plik .fs3 i zapisz jako .mp3", bg=ACCENT, fg="white",
-            relief="flat", padx=14, pady=6, command=self._decode_fs3_ui
-        ).pack(anchor="w", padx=10, pady=(0, 10))
+            relief="flat", padx=14, pady=5, command=self._decode_fs3_ui
+        ).pack(anchor="w", padx=10, pady=(0, 8))
 
         grp_l = ttk.LabelFrame(self.tab_dec, text="Pliki językowe (Data\\Languages\\*.bin → .txt)")
-        grp_l.pack(fill="x", padx=14, pady=8)
+        grp_l.pack(fill="x", padx=14, pady=6)
         ttk.Label(
             grp_l,
             text="Wyeksportuj wszystkie napisy gry (np. Polish.bin lub English.bin) do czytelnego pliku tekstowego.",
             style="Muted.TLabel"
-        ).pack(anchor="w", padx=10, pady=(8, 6))
+        ).pack(anchor="w", padx=10, pady=(6, 4))
         tk.Button(
             grp_l, text="Eksportuj plik językowy .bin do .txt", bg=ACCENT, fg="white",
-            relief="flat", padx=14, pady=6, command=self._decode_lang_ui
-        ).pack(anchor="w", padx=10, pady=(0, 10))
+            relief="flat", padx=14, pady=5, command=self._decode_lang_ui
+        ).pack(anchor="w", padx=10, pady=(0, 8))
 
-    def _export_fsp_ui(self):
-        src = filedialog.askopenfilename(
-            title="Wybierz teksturę .fsp",
-            initialdir=str(self.game_root / "Data" / "Maps_high"),
-            filetypes=[("BSR Texture (*.fsp)", "*.fsp")],
-        )
-        if not src:
+    def _load_fsp_folder(self):
+        sel = self.fsp_folder_var.get()
+        if sel == "Maps_high (główne)":
+            folder = self.game_root / "Data" / "Maps_high"
+        else:
+            folder = self.game_root / "Data" / sel
+        if not folder.exists():
+            self._fsp_files = []
+            self._fsp_idx = 0
+            self.fsp_counter_var.set("0 / 0")
             return
-        src_p = Path(src)
+        self._fsp_files = sorted(folder.glob("*.fsp"), key=lambda p: p.name.lower())
+        self._fsp_idx = 0
+        self._show_current_fsp()
+
+    def _step_fsp(self, delta: int):
+        if not self._fsp_files:
+            return
+        self._fsp_idx = (self._fsp_idx + delta) % len(self._fsp_files)
+        self._show_current_fsp()
+
+    def _show_current_fsp(self):
+        if not self._fsp_files:
+            self.fsp_counter_var.set("0 / 0")
+            self.fsp_source_var.set("Źródło: brak plików .fsp")
+            self.fsp_path_var.set("Ścieżka: —")
+            self.fsp_info_var.set("Wymiary: —")
+            self.fsp_preview_lbl.configure(image="", text="Brak plików")
+            return
+        p = self._fsp_files[self._fsp_idx]
+        self.fsp_counter_var.set(f"{self._fsp_idx + 1} / {len(self._fsp_files)}")
+        sel = self.fsp_folder_var.get()
+        if sel == "Maps_high (główne)":
+            src_desc = "Źródło: Główne tekstury gry (Maps_high)"
+        else:
+            sub = sel.split("\\", 1)[1]
+            src_desc = f"Źródło: Podfolder / Trasa '{sub}'"
+        self.fsp_source_var.set(src_desc)
         try:
-            w, h, fmt, rgba = decode_fsp_to_rgba(src_p)
+            rel = p.relative_to(self.game_root)
+        except ValueError:
+            rel = p
+        self.fsp_path_var.set(f"Ścieżka: {rel}")
+
+        try:
+            w, h, fmt, rgba = decode_fsp_to_rgba(p)
+            fmt_name = {2: "16-bit RGB565", 4: "16-bit ARGB1555", 5: "16-bit ARGB4444", 7: "24-bit BGR", 11: "32-bit BGRA"}.get(fmt, f"fmt={fmt}")
+            self.fsp_info_var.set(f"Wymiary: {w} × {h} px  |  Format: {fmt_name}")
             ppm = rgba_to_ppm(w, h, rgba)
             img = tk.PhotoImage(data=ppm)
-            # Subsample if larger than 180px for crisp thumbnail preview
-            step = max(1, max(w, h) // 160)
+            step = max(1, max(w, h) // 155)
             if step > 1:
                 img = img.subsample(step, step)
             self._fsp_photo = img
-            self.fsp_preview_lbl.configure(image=img, text="", width=img.width(), height=img.height())
-            self.fsp_info_var.set(f"{src_p.name}: {w}x{h} (fmt={fmt})")
-
-            dst = filedialog.asksaveasfilename(
-                title="Zapisz jako .tga",
-                initialfile=src_p.with_suffix(".tga").name,
-                defaultextension=".tga",
-                filetypes=[("Targa Image (*.tga)", "*.tga")],
-            )
-            if dst:
-                fsp_to_tga(src_p, Path(dst))
-                self.status_var.set(f"Wyeksportowano {src_p.name} ({w}x{h}) → {Path(dst).name}")
+            self.fsp_preview_lbl.configure(image=img, text="")
         except Exception as e:
-            messagebox.showerror("Błąd .fsp", str(e))
+            self._fsp_photo = None
+            self.fsp_preview_lbl.configure(image="", text=f"Nieobsługiwany\nformat\n({p.name})")
+            self.fsp_info_var.set(f"Uwaga: {e}")
 
-    def _import_tga_ui(self):
-        src = filedialog.askopenfilename(
-            title="Wybierz edytowany plik .tga (24/32-bit)",
-            filetypes=[("Targa Image (*.tga)", "*.tga")],
-        )
-        if not src:
+    def _export_current_fsp(self):
+        if not self._fsp_files:
             return
-        src_p = Path(src)
+        src_p = self._fsp_files[self._fsp_idx]
         dst = filedialog.asksaveasfilename(
-            title="Zapisz jako teksturę gry .fsp",
-            initialdir=str(self.game_root / "Data" / "Maps_high"),
-            initialfile=src_p.with_suffix(".fsp").name,
-            defaultextension=".fsp",
-            filetypes=[("BSR Texture (*.fsp)", "*.fsp")],
+            title="Zapisz jako .tga",
+            initialfile=src_p.with_suffix(".tga").name,
+            defaultextension=".tga",
+            filetypes=[("Targa Image (*.tga)", "*.tga")],
         )
         if not dst:
             return
         try:
-            w, h, fmt = tga_to_fsp(src_p, Path(dst))
-            self.status_var.set(f"Zaimportowano {src_p.name} → {Path(dst).name} ({w}x{h}, fmt={fmt})!")
+            w, h, _fmt = fsp_to_tga(src_p, Path(dst))
+            self.status_var.set(f"Wyeksportowano {src_p.name} ({w}x{h}) → {Path(dst).name}")
+        except Exception as e:
+            messagebox.showerror("Błąd eksportu .fsp", str(e))
+
+    def _import_tga_to_current_fsp(self):
+        if not self._fsp_files:
+            return
+        dst_p = self._fsp_files[self._fsp_idx]
+        src = filedialog.askopenfilename(
+            title=f"Wybierz plik .tga do podmiany {dst_p.name}",
+            filetypes=[("Targa Image (*.tga)", "*.tga")],
+        )
+        if not src:
+            return
+        try:
+            w, h, fmt = tga_to_fsp(Path(src), dst_p)
+            self._show_current_fsp()
+            self.status_var.set(f"Podmieniono {dst_p.name} ({w}x{h}, fmt={fmt})!")
         except Exception as e:
             messagebox.showerror("Błąd importu .tga", str(e))
+
+    def _restore_current_fsp(self):
+        if not self._fsp_files:
+            return
+        dst_p = self._fsp_files[self._fsp_idx]
+        try:
+            rel = dst_p.relative_to(self.game_root)
+            bak_p = self.game_root / "!Backup_oem" / rel
+            if not bak_p.exists():
+                messagebox.showwarning("Brak kopii", f"Nie znaleziono oryginału w:\n{bak_p}")
+                return
+            dst_p.write_bytes(bak_p.read_bytes())
+            self._show_current_fsp()
+            self.status_var.set(f"Przywrócono oryginalną teksturę {dst_p.name} z !Backup_oem.")
+        except Exception as e:
+            messagebox.showerror("Błąd przywracania", str(e))
 
     def _decode_fs3_ui(self):
         src = filedialog.askopenfilename(
