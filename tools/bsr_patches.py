@@ -52,11 +52,12 @@ def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: in
     exe_path = game_root / "Big Scale Racing.exe"
     buf = bytearray(exe_path.read_bytes())
 
-    max_opp = max(7, min(31, int(max_opponents)))
+    max_opp = max(7, min(30, int(max_opponents)))
     buf[OFF_DEFAULT_MAX_OPP] = max_opp
     buf[OFF_MORECARS_OPP] = max_opp
-    # Lift Open Race per-class cap (original 2 -> 31) so 21..32 cars actually spawn!
-    buf[OFF_OPEN_MAX_PER_CLS] = 31 if max_opp > 19 else 2
+    # Lift Open Race per-class cap (original 2 -> 30) so up to 30 AI (31 cars on track) spawn cleanly!
+    # Note: GameApp::players[32] holds Player1 + Player2 + up to 30 AI = 32 slots max.
+    buf[OFF_OPEN_MAX_PER_CLS] = 30 if max_opp > 19 else 2
 
     mins = max(1, min(999, int(endurance_minutes)))
     struct.pack_into("<I", buf, OFF_RACELEN_20MIN, mins)
