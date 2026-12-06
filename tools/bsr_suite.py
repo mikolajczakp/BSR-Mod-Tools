@@ -18,6 +18,7 @@ from bsr_patches import (
     apply_exe_patches,
     read_status,
     restore_binaries,
+    upgrade_minimap_font,
 )
 from bsr_reverse import (
     get_track_meta_info,
@@ -606,8 +607,9 @@ class BSRModSuite(tk.Tk):
         try:
             apply_exe_patches(self.game_root, self.opp_var.get(), self.mins_var.get())
             apply_bamms_sqrt_guard(self.game_root, self.sqrt_var.get())
+            upgrade_minimap_font(self.game_root)
             self._refresh_patch_status()
-            self.status_var.set("Patche EXE i bamms.dll zapisane pomyślnie!")
+            self.status_var.set("Patche EXE, bamms i font_minimap (dwucyfrowe tła) zapisane pomyślnie!")
         except PermissionError:
             messagebox.showerror("Plik zablokowany", "Najpierw zamknij grę Big Scale Racing.exe!")
         except Exception as e:

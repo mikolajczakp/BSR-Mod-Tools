@@ -14,6 +14,8 @@ import re
 import shutil
 import struct
 
+from bsr_crypto import xor_transform
+
 
 def _parse_meta_fso(data: bytes) -> tuple[list[tuple[int, str]], list[tuple[int, int]]]:
     """Return (nodes[(node_off, name)], meshes[(v_start, nv)])."""
@@ -128,20 +130,24 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
                     buf[node_off + idx + 4] = ord("l")
             ai_count += 1
 
-    # Reverse ALL regular lap checkpoints [cp01..cpN] -> [cpN..cp01], flip each normal,
-    # and shift start/finish line 2 checkpoints further ahead onto a clean straight!
+    # Keep checkpoint01 at the ACTUAL painted start/finish line (flipped 180 deg)
+    # and reverse checkpoint02..N -> checkpointN..02 (each flipped 180 deg)!
     checkpoints.sort(key=lambda x: x[0])
     if checkpoints:
         flipped = [_flip_segment(_read_verts(buf, vs, nv)) for _, vs, nv in checkpoints]
-        flipped.reverse()
-        if len(flipped) > 2:
-            flipped = flipped[2:] + flipped[:2]
+        flipped = [flipped[0]] + list(reversed(flipped[1:]))
         for (_, vs, nv), vv in zip(checkpoints, flipped):
             if len(vv) == nv:
                 _write_verts(buf, vs, vv)
 
     dst_path.write_bytes(buf)
-    # Expand to 32 gridpos slots AND place a clean 32-car F1 grid right behind new CP1!
+    # Also reverse the minimap red checkpoint dots in <track>.bin (sizes S/M/L at 0x3A0/0x4A0/0x5A0)
+    src_bin = src_path.with_name(src_path.name.replace("_meta.fso", ".bin"))
+    dst_bin = dst_path.with_name(dst_path.name.replace("_meta.fso", ".bin"))
+    if src_bin.exists():
+        reverse_track_bin_minimap_dots(src_bin, dst_bin, len(checkpoints))
+
+    # Expand to 32 gridpos slots AND place a clean 32-car F1 grid right behind CP1!
     total_grid = expand_gridpos_to_32(dst_path)
     auto_place_grid_behind_cp1(dst_path)
     return {
@@ -149,6 +155,19 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
         "checkpoints": len(checkpoints),
         "ai_lines": ai_count,
     }
+
+
+def reverse_track_bin_minimap_dots(src_bin: Path, dst_bin: Path, reg_cp_count: int) -> None:
+    """Reverse minimap checkpoint dot order (dots[1..reg_cp-1]) in <track>.bin for all 3 minimap sizes."""
+    raw = bytearray(xor_transform(src_bin.read_bytes()))
+    n_dots = reg_cp_count - 1  # dot[0]=(0,0), dot[1..reg_cp-1] = CP2..CP_last
+    if n_dots >= 2 and len(raw) >= 0x6A0:
+        for table_off in (0x03A0, 0x04A0, 0x05A0):
+            entries = [raw[table_off + i * 8:table_off + (i + 1) * 8] for i in range(1, n_dots + 1)]
+            entries.reverse()
+            for idx, entry in enumerate(entries, start=1):
+                raw[table_off + idx * 8:table_off + (idx + 1) * 8] = entry
+    dst_bin.write_bytes(xor_transform(bytes(raw)))
 
 
 def auto_place_grid_behind_cp1(meta_path: Path, row_step: float = 1.6, col_off: float = 0.70) -> int:
@@ -237,14 +256,17 @@ def get_track_meta_info(game_root: Path, track: str) -> tuple[bool, int]:
     src_bytes = src.read_bytes()
     if src_bytes == dst_bytes:
         return False, num_grid
-    # Compare CP1 midpoint or aii01 start tangent against OEM to distinguish 32-slot Normal vs Reversed
+    # Compare CP1 orientation vector (p3 - p0) against OEM to detect Reverse even when CP1 stays in place!
     s_nodes, s_meshes = _parse_meta_fso(src_bytes)
     s_cp1 = next(((vs, nv) for (_, n), (vs, nv) in zip(s_nodes, s_meshes) if n.lower().endswith("checkpoint01")), None)
     d_cp1 = next(((vs, nv) for (_, n), (vs, nv) in zip(d_nodes, d_meshes) if n.lower().endswith("checkpoint01")), None)
-    if s_cp1 and d_cp1:
+    if s_cp1 and d_cp1 and s_cp1[1] >= 4 and d_cp1[1] >= 4:
         sp0 = struct.unpack_from("<3f", src_bytes, s_cp1[0])
+        sp3 = struct.unpack_from("<3f", src_bytes, s_cp1[0] + 3 * 12)
         dp0 = struct.unpack_from("<3f", dst_bytes, d_cp1[0])
-        if math.hypot(sp0[0] - dp0[0], sp0[1] - dp0[1]) > 0.5:
+        dp3 = struct.unpack_from("<3f", dst_bytes, d_cp1[0] + 3 * 12)
+        dot = (sp3[0] - sp0[0]) * (dp3[0] - dp0[0]) + (sp3[1] - sp0[1]) * (dp3[1] - dp0[1])
+        if dot < 0.0:
             return True, num_grid
     return False, num_grid
 
@@ -255,12 +277,16 @@ def is_track_reversed(game_root: Path, track: str) -> bool:
 
 
 def prepare_normal_track_32(game_root: Path, track: str) -> int:
-    """Restore normal track from !Backup_oem AND expand + align 32 grid slots for 31-car races."""
+    """Restore normal track (.fso + .bin minimap dots) from !Backup_oem AND expand + align 32 grid slots."""
     src = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}_meta.fso"
     dst = game_root / "Data" / "Tracks" / f"{track}_meta.fso"
     if not src.exists():
         return 0
     shutil.copy2(src, dst)
+    src_bin = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}.bin"
+    dst_bin = game_root / "Data" / "Tracks" / f"{track}.bin"
+    if src_bin.exists():
+        shutil.copy2(src_bin, dst_bin)
     total = expand_gridpos_to_32(dst)
     auto_place_grid_behind_cp1(dst)
     return total
@@ -375,6 +401,10 @@ def expand_gridpos_to_32(meta_path: Path) -> int:
 def restore_track_meta(game_root: Path, track: str) -> bool:
     src = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}_meta.fso"
     dst = game_root / "Data" / "Tracks" / f"{track}_meta.fso"
+    src_bin = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}.bin"
+    dst_bin = game_root / "Data" / "Tracks" / f"{track}.bin"
+    if src_bin.exists():
+        shutil.copy2(src_bin, dst_bin)
     if src.exists():
         shutil.copy2(src, dst)
         return True

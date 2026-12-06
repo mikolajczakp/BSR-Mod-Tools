@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from pathlib import Path
 import shutil
 import struct
+import tempfile
+
+from bsr_fsp import decode_fsp_to_rgba, tga_to_fsp
 
 IMAGE_BASE = 0x00400000
 
@@ -55,6 +58,36 @@ AI_LINE_GUARD_SITES = [
     (0x2234D, bytes.fromhex("73 09 8b 94 82 c8 0d 00 00 eb 02 33 d2"),
               bytes.fromhex("72 02 33 c0 8b 94 82 c8 0d 00 00 90 90")),
 ]
+
+# Minimap 2-digit position renderer (1..99) + buffer expansion (66 -> 127 sprites):
+# Fixes position 10..31 wrapping into the next font color row as single-digit "0", "1", etc.
+# and disables dead Loop 2 (0x41B6BE..0x41B8C1) to use it as a clean 2-digit emitter cave.
+MINIMAP_INIT_SITES = [
+    (0x1B244, bytes.fromhex("6a 42"), bytes.fromhex("6a 7f")),
+    (0x1B24E, bytes.fromhex("68 08 01 00 00"), bytes.fromhex("68 fc 01 00 00")),
+    (0x1B25B, bytes.fromhex("68 08 01 00 00"), bytes.fromhex("68 fc 01 00 00")),
+]
+OFF_MINIMAP_HOOK    = 0x1B669
+MINIMAP_HOOK_ORIG   = bytes.fromhex("8a 8f a4 00 00 00 8b 56 34 02 c1")
+MINIMAP_HOOK_PATCH  = bytes.fromhex("e9 5f 00 00 00 90 90 90 90 90 90")
+OFF_MINIMAP_SKIP2   = 0x1B6BE
+MINIMAP_SKIP2_ORIG  = bytes.fromhex("33 db 85 c0 0f")
+MINIMAP_SKIP2_PATCH = bytes.fromhex("e9 ff 01 00 00")
+OFF_MINIMAP_CAVE    = 0x1B6CD
+MINIMAP_CAVE_PATCH  = bytes.fromhex(
+    "50 d9 44 24 1c d8 25 48 d4 4c 00 e8 53 34 08 00 "
+    "50 d9 44 24 24 d8 25 48 d4 4c 00 e8 43 34 08 00 "
+    "50 8b 87 a4 00 00 00 83 f8 63 76 05 b8 63 00 00 00 "
+    "83 f8 0a 72 5b b1 0a f6 f1 50 8b 56 34 83 fa 7d 73 4b "
+    "02 44 24 0c 8b 4e 38 88 04 11 8b 44 24 08 83 e8 04 "
+    "8b 4e 3c 89 04 91 8b 44 24 04 8b 4e 40 89 04 91 42 "
+    "8a 44 24 01 02 44 24 0c 8b 4e 38 88 04 11 8b 44 24 08 "
+    "83 c0 04 8b 4e 3c 89 04 91 8b 44 24 04 8b 4e 40 89 04 91 "
+    "42 89 56 34 58 eb 2a 8b 56 34 83 fa 7e 73 22 02 44 24 08 "
+    "8b 4e 38 88 04 11 8b 44 24 04 8b 4e 3c 89 04 91 "
+    "8b 44 24 00 8b 4e 40 89 04 91 42 89 56 34 83 c4 0c "
+    "8b 56 34 8b 44 24 4c e9 1c ff ff ff"
+)
 
 # bamms.dll offsets
 OFF_BAMMS_SQRT_ERR  = 0x91D80   # Original: DB 2D 80 DE 10 10 (fld NaN -> Fortran M6201 crash)
@@ -145,7 +178,101 @@ def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: in
             raise ValueError(f"Nieoczekiwane bajty przy AI line guard @ 0x{off:X}")
         buf[off:off + len(patch_b)] = patch_b
 
+    # Patch Minimap::Init & Minimap::Draw for full 2-digit opponent positions (1..99)
+    for off, orig_b, patch_b in MINIMAP_INIT_SITES:
+        cur = bytes(buf[off:off + len(orig_b)])
+        if cur not in (orig_b, patch_b):
+            raise ValueError(f"Nieoczekiwane bajty przy Minimap::Init @ 0x{off:X}")
+        buf[off:off + len(patch_b)] = patch_b
+
+    if bytes(buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_ORIG)]) not in (MINIMAP_HOOK_ORIG, MINIMAP_HOOK_PATCH):
+        raise ValueError("Nieoczekiwane bajty przy Minimap::Draw hook")
+    if bytes(buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ORIG)]) not in (MINIMAP_SKIP2_ORIG, MINIMAP_SKIP2_PATCH):
+        raise ValueError("Nieoczekiwane bajty przy Minimap::Draw Loop 2")
+    buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_PATCH)] = MINIMAP_HOOK_PATCH
+    buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_PATCH)] = MINIMAP_SKIP2_PATCH
+    buf[OFF_MINIMAP_CAVE:OFF_MINIMAP_CAVE + len(MINIMAP_CAVE_PATCH)] = MINIMAP_CAVE_PATCH
+
     exe_path.write_bytes(buf)
+
+
+# Crisp 5x7 bold bitmap digits 0..9 for high-contrast minimap badges
+_DIGIT_5X7 = [
+    ["01110", "11011", "11011", "11011", "11011", "11011", "01110"],  # 0
+    ["00110", "01110", "00110", "00110", "00110", "00110", "01111"],  # 1
+    ["01110", "11011", "00011", "00110", "01100", "11000", "11111"],  # 2
+    ["01110", "11011", "00011", "00110", "00011", "11011", "01110"],  # 3
+    ["00110", "01110", "11010", "11010", "11111", "00010", "00010"],  # 4
+    ["11111", "11000", "11110", "00011", "00011", "11011", "01110"],  # 5
+    ["01110", "11000", "11110", "11011", "11011", "11011", "01110"],  # 6
+    ["11111", "00011", "00110", "00110", "01100", "01100", "01100"],  # 7
+    ["01110", "11011", "11011", "01110", "11011", "11011", "01110"],  # 8
+    ["01110", "11011", "11011", "01111", "00011", "00110", "01100"],  # 9
+]
+
+
+def upgrade_minimap_font(game_root: Path) -> list[Path]:
+    """Paint high-contrast solid pill backgrounds + bold digits into font_minimap.fsp (Maps_high & Maps_low)."""
+    # (y_top, bg_rgba, border_rgba, fg_rgba) matching exact 4Space red-bar bands:
+    row_styles = [
+        (105, (20, 24, 34, 245),  (185, 195, 210, 255), (255, 255, 255, 255)),  # Other AI (dark badge + white)
+        (93,  (22, 195, 70, 255), (225, 255, 230, 255), (0, 0, 0, 255)),        # Player (bright green + black)
+        (81,  (30, 115, 245, 255),(195, 230, 255, 255), (255, 255, 255, 255)),  # Car behind (blue + white)
+        (69,  (255, 200, 20, 255),(110, 75, 0, 255),    (0, 0, 0, 255)),        # Car ahead (gold + black)
+        (57,  (225, 35, 45, 255), (255, 215, 215, 255), (255, 255, 255, 255)),  # Leader #1 (red + white)
+    ]
+
+    updated: list[Path] = []
+    for sub in ("Maps_high", "Maps_low"):
+        src = game_root / "!Backup_oem" / "Data" / sub / "font_minimap.fsp"
+        dst = game_root / "Data" / sub / "font_minimap.fsp"
+        if not src.exists():
+            continue
+        w, h, _fmt, rgba_bytes = decode_fsp_to_rgba(src)
+        px = bytearray(rgba_bytes)
+
+        for y0, bg, border, fg in row_styles:
+            for d in range(10):
+                x0 = d * 10 + 1  # Keep red delimiter bar at x = d*10 untouched!
+                # Paint 9x11 solid badge inside [x0..x0+8, y0..y0+10]
+                for ry in range(11):
+                    yy = y0 + ry
+                    is_tb = (ry == 0 or ry == 10)
+                    for rx in range(9):
+                        xx = x0 + rx
+                        col = border if is_tb else bg
+                        off = (yy * w + xx) * 4
+                        px[off:off + 4] = bytes(col)
+                # Paint crisp 5x7 bold digit centered at (x0+2, y0+2).
+                # Note: BSR .fsp font textures are stored bottom-up relative to screen Y,
+                # so we write each glyph vertically flipped (matching OEM font_minimap.fsp)!
+                glyph = _DIGIT_5X7[d]
+                for gy, row_str in enumerate(reversed(glyph)):
+                    yy = y0 + 2 + gy
+                    for gx, ch in enumerate(row_str):
+                        if ch == "1":
+                            xx = x0 + 2 + gx
+                            off = (yy * w + xx) * 4
+                            px[off:off + 4] = bytes(fg)
+
+        # Write 32-bit uncompressed top-down TGA and encode back using exact original FSO/FSP format!
+        tga_hdr = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 32, 0x28)
+        bgra = bytearray(w * h * 4)
+        for i in range(0, w * h * 4, 4):
+            bgra[i]     = px[i + 2]
+            bgra[i + 1] = px[i + 1]
+            bgra[i + 2] = px[i]
+            bgra[i + 3] = px[i + 3]
+        with tempfile.NamedTemporaryFile(suffix=".tga", delete=False) as tf:
+            tf.write(tga_hdr)
+            tf.write(bgra)
+            tmp_tga = Path(tf.name)
+        try:
+            tga_to_fsp(tmp_tga, dst)
+        finally:
+            tmp_tga.unlink(missing_ok=True)
+        updated.append(dst)
+    return updated
 
 
 def apply_bamms_sqrt_guard(game_root: Path, enable: bool) -> None:
@@ -168,3 +295,7 @@ def restore_binaries(game_root: Path) -> None:
         src = game_root / "!Backup_oem" / name
         if src.exists():
             shutil.copy2(src, game_root / name)
+    for sub in ("Maps_high", "Maps_low"):
+        src = game_root / "!Backup_oem" / "Data" / sub / "font_minimap.fsp"
+        if src.exists():
+            shutil.copy2(src, game_root / "Data" / sub / "font_minimap.fsp")
