@@ -1101,26 +1101,6 @@ unsafe extern "system" fn arrow_wnd_proc(hwnd: HWnd, msg: u32, w: WParam, l: LPa
     DefWindowProcA(hwnd, msg, w, l)
 }
 
-fn read_config_resolution() -> (i32, i32) {
-    let mut w = 0i32;
-    let mut h = 0i32;
-    if let Ok(text) = std::fs::read_to_string("Config.ini") {
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().parse::<i32>().unwrap_or(0);
-                if key == "horizontalresolution" && val > 0 {
-                    w = val;
-                } else if key == "verticalresolution" && val > 0 {
-                    h = val;
-                }
-            }
-        }
-    }
-    (w, h)
-}
-
 fn start_minimap_arrow_thread() {
     if ARROW_THREAD_STARTED.swap(true, Ordering::SeqCst) {
         return;
@@ -1193,7 +1173,6 @@ fn start_minimap_arrow_thread() {
         log_debug(&format!("[MinimapHD] Overlay ready: hwnd=0x{:X} hbmp=0x{:X}", hwnd as usize, hbmp as usize));
 
         let my_pid = GetCurrentProcessId();
-        let (cfg_rw, cfg_rh) = read_config_resolution();
         let mut game_hwnd: HWnd = ptr::null_mut();
         let mut last_seq: u32 = 0;
         let mut last_active: Option<Instant> = None;
@@ -1265,19 +1244,15 @@ fn start_minimap_arrow_thread() {
                     }
                     let client_w = (rc.right - rc.left).max(1);
                     let client_h = (rc.bottom - rc.top).max(1);
-                    let render_w = if cfg_rw > 0 { cfg_rw } else { client_w };
-                    let render_h = if cfg_rh > 0 { cfg_rh } else { client_h };
-                    let scale_x = client_w as f32 / render_w as f32;
-                    let scale_y = client_h as f32 / render_h as f32;
 
                     let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (MM_OVL_W * MM_OVL_H) as usize);
                     pixels.fill(0);
 
                     for &(sx, sy, ang, role, _prio) in &cars_buf[..n_cars] {
                         let (tint, sz, _) = role_tint_and_size(role);
-                        // 4Space uses bottom-up screen Y (0 = bottom, render_h = top)!
-                        let win_x = sx * scale_x;
-                        let win_y = (render_h as f32 - sy) * scale_y;
+                        // 4Space D3D renders 1:1 into the window client rect with Y=0 at bottom!
+                        let win_x = sx;
+                        let win_y = client_h as f32 - sy;
                         let win_ang = -ang;
                         blit_rotated_arrow(pixels, MM_OVL_W, MM_OVL_H, &sprite, win_x, win_y, win_ang, tint, sz);
                     }
@@ -1315,13 +1290,13 @@ fn start_minimap_arrow_thread() {
                     }
                     if !logged_active && n_cars > 0 {
                         let c0 = cars_buf[0];
-                        let wx0 = c0.0 * scale_x;
-                        let wy0 = (render_h as f32 - c0.1) * scale_y;
+                        let wx0 = c0.0;
+                        let wy0 = client_h as f32 - c0.1;
                         let err = if ulw_ret == 0 { GetLastError() } else { 0 };
                         log_debug(&format!(
-                            "[MinimapHD] ACTIVE: seq={} cars={} pt=({},{}) rc=({}x{}) cfg=({}x{}) car0_win=({:.1},{:.1},ang={:.2},role=0x{:X}) ulw={} err={}",
+                            "[MinimapHD] ACTIVE: seq={} cars={} pt=({},{}) rc=({}x{}) car0_win=({:.1},{:.1},ang={:.2},role=0x{:X}) ulw={} err={}",
                             seq, n_cars, pt_dst.x, pt_dst.y,
-                            client_w, client_h, render_w, render_h,
+                            client_w, client_h,
                             wx0, wy0, -c0.2, c0.3, ulw_ret, err
                         ));
                         logged_active = true;
