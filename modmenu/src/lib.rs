@@ -86,6 +86,45 @@ struct ExceptionPointers {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct BlendFunction {
+    blend_op: u8,
+    blend_flags: u8,
+    source_constant_alpha: u8,
+    alpha_format: u8,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    bi_size: u32,
+    bi_width: i32,
+    bi_height: i32,
+    bi_planes: u16,
+    bi_bit_count: u16,
+    bi_compression: u32,
+    bi_size_image: u32,
+    bi_x_pels_per_meter: i32,
+    bi_y_pels_per_meter: i32,
+    bi_clr_used: u32,
+    bi_clr_important: u32,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    bmi_header: BitmapInfoHeader,
+    bmi_colors: [u32; 1],
+}
+
+type EnumWindowsProc = unsafe extern "system" fn(HWnd, LParam) -> i32;
+
+#[repr(C)]
 struct WndClassA {
     style: u32,
     lpfn_wnd_proc: WndProc,
@@ -107,6 +146,7 @@ extern "system" {
     fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
     fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> i32;
     fn SetUnhandledExceptionFilter(filter: Option<TopLevelExceptionFilter>) -> *mut c_void;
+    fn GetCurrentProcessId() -> u32;
 }
 
 #[link(name = "user32")]
@@ -147,6 +187,27 @@ extern "system" {
     fn EndPaint(hwnd: HWnd, lp_paint: *const PaintStruct) -> i32;
     fn FillRect(hdc: HDc, lprc: *const Rect, hbr: HBrush) -> c_int;
     fn DrawTextA(hdc: HDc, lpch_text: *const c_char, cch_text: c_int, lprc: *mut Rect, format: u32) -> c_int;
+    fn UpdateLayeredWindow(
+        hwnd: HWnd,
+        hdc_dst: HDc,
+        ppt_dst: *const Point,
+        psize: *const Size,
+        hdc_src: HDc,
+        ppt_src: *const Point,
+        cr_key: u32,
+        pblend: *const BlendFunction,
+        dw_flags: u32,
+    ) -> i32;
+    fn GetDC(hwnd: HWnd) -> HDc;
+    fn ReleaseDC(hwnd: HWnd, hdc: HDc) -> c_int;
+    fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: LParam) -> i32;
+    fn GetWindowThreadProcessId(hwnd: HWnd, lpdw_process_id: *mut u32) -> u32;
+    fn GetForegroundWindow() -> HWnd;
+    fn IsWindowVisible(hwnd: HWnd) -> i32;
+    fn IsIconic(hwnd: HWnd) -> i32;
+    fn GetClientRect(hwnd: HWnd, lp_rect: *mut Rect) -> i32;
+    fn ClientToScreen(hwnd: HWnd, lp_point: *mut Point) -> i32;
+    fn GetClassNameA(hwnd: HWnd, lp_class_name: *mut c_char, n_max_count: c_int) -> c_int;
 }
 
 #[link(name = "gdi32")]
@@ -172,6 +233,16 @@ extern "system" {
     fn DeleteObject(ho: HGdiObj) -> i32;
     fn SetBkMode(hdc: HDc, mode: c_int) -> c_int;
     fn SetTextColor(hdc: HDc, color: u32) -> u32;
+    fn CreateCompatibleDC(hdc: HDc) -> HDc;
+    fn DeleteDC(hdc: HDc) -> i32;
+    fn CreateDIBSection(
+        hdc: HDc,
+        pbmi: *const BitmapInfo,
+        usage: u32,
+        ppv_bits: *mut *mut c_void,
+        h_section: *mut c_void,
+        offset: u32,
+    ) -> HGdiObj;
 }
 
 const WS_POPUP: u32 = 0x8000_0000;
@@ -251,6 +322,7 @@ struct OrigFns {
 
 static ORIG: OnceLock<OrigFns> = OnceLock::new();
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static ARROW_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static LAST_RACE_SIG: AtomicUsize = AtomicUsize::new(0);
 
@@ -608,8 +680,9 @@ fn orig() -> &'static OrigFns {
         }
         log_msg("Loaded bamms_orig.dll! Press Insert to open Numpad Mod Menu.");
         SetUnhandledExceptionFilter(Some(bsr_crash_filter));
-        log_debug("=== BSR Diagnostic & Crash Logger v0.5 initialized ===");
+        log_debug("=== BSR Diagnostic & Crash Logger v0.6 initialized ===");
         start_overlay_thread();
+        start_minimap_arrow_thread();
         OrigFns {
             set_earth_data: std::mem::transmute(resolve(h, b"bamms_SetEarthDataFunction\0")),
             get_num_models: std::mem::transmute(resolve(h, b"bamms_GetNumberOfModelDefinitions\0")),
@@ -807,6 +880,365 @@ fn start_overlay_thread() {
             }
 
             thread::sleep(Duration::from_millis(30));
+        }
+    });
+}
+
+// --- Smooth 60 FPS Continuous-Angle HD Minimap Arrows Overlay (reads Data\minimap_arrow.tga) ---
+
+const MM_BSS_SEQ: usize = 0x0052_6D40;
+const MM_BSS_CNT: usize = 0x0052_6D44;
+const MM_BSS_ITEMS: usize = 0x0052_6D48;
+const MM_OVL_W: i32 = 580;
+const MM_OVL_H: i32 = 340;
+const ULW_ALPHA: u32 = 0x02;
+const AC_SRC_OVER: u8 = 0x00;
+const AC_SRC_ALPHA: u8 = 0x01;
+
+struct ArrowSprite {
+    w: usize,
+    h: usize,
+    rgba: Vec<u8>,
+}
+
+fn load_arrow_tga() -> ArrowSprite {
+    if let Ok(raw) = std::fs::read("Data\\minimap_arrow.tga") {
+        if raw.len() >= 18 {
+            let id_len = raw[0] as usize;
+            let img_type = raw[2];
+            let w = u16::from_le_bytes([raw[12], raw[13]]) as usize;
+            let h = u16::from_le_bytes([raw[14], raw[15]]) as usize;
+            let bpp = raw[16];
+            let desc = raw[17];
+            let off = 18 + id_len;
+            if img_type == 2 && bpp == 32 && w > 0 && h > 0 && w <= 128 && h <= 128 && raw.len() >= off + w * h * 4 {
+                let top_down = (desc & 0x20) != 0;
+                let mut rgba = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    let sy = if top_down { y } else { h - 1 - y };
+                    for x in 0..w {
+                        let s = off + (sy * w + x) * 4;
+                        let d = (y * w + x) * 4;
+                        rgba[d] = raw[s + 2];     // R
+                        rgba[d + 1] = raw[s + 1]; // G
+                        rgba[d + 2] = raw[s];     // B
+                        rgba[d + 3] = raw[s + 3]; // A
+                    }
+                }
+                log_debug(&format!("[MinimapHD] Loaded Data\\minimap_arrow.tga ({}x{})", w, h));
+                return ArrowSprite { w, h, rgba };
+            }
+        }
+    }
+    let w = 32usize;
+    let h = 32usize;
+    let mut rgba = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let px = x as f32 - 15.5;
+            let py = (y as f32 - 15.5).abs();
+            let in_o = px <= 13.0 && px >= -10.5 && py <= (13.0 - px) * 0.48 && (px > -5.5 || py > (-5.5 - px) * 1.4);
+            let in_i = px <= 9.5 && px >= -8.0 && py <= (9.5 - px) * 0.44 && (px > -3.5 || py > (-3.5 - px) * 1.4);
+            if in_o {
+                let v = if in_i { 255u8 } else { 20u8 };
+                let d = (y * w + x) * 4;
+                rgba[d] = v;
+                rgba[d + 1] = v;
+                rgba[d + 2] = v;
+                rgba[d + 3] = 255;
+            }
+        }
+    }
+    ArrowSprite { w, h, rgba }
+}
+
+struct EnumState {
+    pid: u32,
+    found: HWnd,
+}
+
+unsafe extern "system" fn enum_game_win_cb(hwnd: HWnd, lparam: LParam) -> i32 {
+    let st = &mut *(lparam as *mut EnumState);
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut wpid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut wpid);
+    if wpid != st.pid {
+        return 1;
+    }
+    let mut cls = [0u8; 64];
+    let n = GetClassNameA(hwnd, cls.as_mut_ptr() as *mut c_char, 63) as usize;
+    let cname = std::str::from_utf8(&cls[..n]).unwrap_or("");
+    if cname == "BSRModMenuNumpad" || cname == "BSRMinimapArrowsHD" {
+        return 1;
+    }
+    let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+    if GetClientRect(hwnd, &mut rc) != 0 && (rc.right - rc.left) >= 400 && (rc.bottom - rc.top) >= 300 {
+        st.found = hwnd;
+        return 0;
+    }
+    1
+}
+
+unsafe fn find_game_hwnd(pid: u32) -> HWnd {
+    let mut st = EnumState { pid, found: ptr::null_mut() };
+    EnumWindows(enum_game_win_cb, (&mut st as *mut EnumState) as LParam);
+    st.found
+}
+
+fn role_tint_and_size(role: u32) -> ((f32, f32, f32), f32, u8) {
+    match role {
+        0x34 => ((0.12, 0.96, 0.30), 17.5, 4), // Player: Bright Green (always on top!)
+        0x52 => ((0.98, 0.16, 0.22), 16.5, 3), // Leader #1: Bright Red
+        0x48 => ((1.00, 0.84, 0.10), 16.0, 2), // Ahead of player: Bright Gold
+        0x3E => ((0.22, 0.62, 1.00), 16.0, 1), // Behind player: Vibrant Blue
+        _    => ((0.95, 0.97, 1.00), 14.0, 0), // Other AI: Crisp White
+    }
+}
+
+fn blit_rotated_arrow(
+    dst: &mut [u32],
+    dw: i32,
+    dh: i32,
+    spr: &ArrowSprite,
+    cx: f32,
+    cy: f32,
+    angle: f32,
+    tint: (f32, f32, f32),
+    dst_size: f32,
+) {
+    let half = dst_size * 0.62;
+    let x0 = ((cx - half).floor() as i32).max(0);
+    let x1 = ((cx + half).ceil() as i32).min(dw - 1);
+    let y0 = ((cy - half).floor() as i32).max(0);
+    let y1 = ((cy + half).ceil() as i32).min(dh - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+    let cos_a = angle.cos();
+    let sin_a = angle.sin();
+    let scale = (spr.w as f32) / dst_size;
+    let sw_f = spr.w as f32;
+    let sh_f = spr.h as f32;
+    let sw = spr.w as i32;
+    let sh = spr.h as i32;
+
+    for py in y0..=y1 {
+        let ry = (py as f32 + 0.5) - cy;
+        for px in x0..=x1 {
+            let rx = (px as f32 + 0.5) - cx;
+            let ux = (rx * cos_a + ry * sin_a) * scale + sw_f * 0.5 - 0.5;
+            let uy = (-rx * sin_a + ry * cos_a) * scale + sh_f * 0.5 - 0.5;
+            let ix = ux.floor() as i32;
+            let iy = uy.floor() as i32;
+            if ix < -1 || iy < -1 || ix >= sw || iy >= sh {
+                continue;
+            }
+            let fx = ux - ix as f32;
+            let fy = uy - iy as f32;
+
+            let sample = |sx: i32, sy: i32| -> [f32; 4] {
+                if sx < 0 || sy < 0 || sx >= sw || sy >= sh {
+                    [0.0; 4]
+                } else {
+                    let o = ((sy as usize) * spr.w + (sx as usize)) * 4;
+                    [
+                        spr.rgba[o] as f32,
+                        spr.rgba[o + 1] as f32,
+                        spr.rgba[o + 2] as f32,
+                        spr.rgba[o + 3] as f32,
+                    ]
+                }
+            };
+            let c00 = sample(ix, iy);
+            let c10 = sample(ix + 1, iy);
+            let c01 = sample(ix, iy + 1);
+            let c11 = sample(ix + 1, iy + 1);
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+
+            let sa = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) / 255.0;
+            if sa <= 0.01 {
+                continue;
+            }
+            let sr = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * tint.0;
+            let sg = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * tint.1;
+            let sb = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * tint.2;
+
+            let idx = (py * dw + px) as usize;
+            let dp = dst[idx];
+            let db = (dp & 0xFF) as f32;
+            let dg = ((dp >> 8) & 0xFF) as f32;
+            let dr = ((dp >> 16) & 0xFF) as f32;
+            let da = ((dp >> 24) & 0xFF) as f32;
+
+            let inv = 1.0 - sa;
+            let ob = (sb * sa + db * inv).min(255.0) as u32;
+            let og = (sg * sa + dg * inv).min(255.0) as u32;
+            let or = (sr * sa + dr * inv).min(255.0) as u32;
+            let oa = (sa * 255.0 + da * inv).min(255.0) as u32;
+            dst[idx] = (oa << 24) | (or << 16) | (og << 8) | ob;
+        }
+    }
+}
+
+unsafe extern "system" fn arrow_wnd_proc(hwnd: HWnd, msg: u32, w: WParam, l: LParam) -> LResult {
+    DefWindowProcA(hwnd, msg, w, l)
+}
+
+fn start_minimap_arrow_thread() {
+    if ARROW_THREAD_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    thread::spawn(|| unsafe {
+        let sprite = load_arrow_tga();
+        let hinst = GetModuleHandleA(ptr::null());
+        let cls_name = b"BSRMinimapArrowsHD\0";
+        let wc = WndClassA {
+            style: 0,
+            lpfn_wnd_proc: arrow_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: ptr::null_mut(),
+            h_cursor: ptr::null_mut(),
+            hbr_background: ptr::null_mut(),
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: cls_name.as_ptr() as *const c_char,
+        };
+        RegisterClassA(&wc);
+
+        let hwnd = CreateWindowExA(
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            cls_name.as_ptr() as *const c_char,
+            b"BSR HD Arrows\0".as_ptr() as *const c_char,
+            WS_POPUP,
+            0,
+            0,
+            MM_OVL_W,
+            MM_OVL_H,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let screen_dc = GetDC(ptr::null_mut());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmi = BitmapInfo {
+            bmi_header: BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: MM_OVL_W,
+                bi_height: -MM_OVL_H,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+            bmi_colors: [0],
+        };
+        let mut bits_ptr: *mut c_void = ptr::null_mut();
+        let hbmp = CreateDIBSection(mem_dc, &bmi, 0, &mut bits_ptr, ptr::null_mut(), 0);
+        if hbmp.is_null() || bits_ptr.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            return;
+        }
+        let _old_bmp = SelectObject(mem_dc, hbmp);
+        let my_pid = GetCurrentProcessId();
+        let mut game_hwnd: HWnd = ptr::null_mut();
+        let mut last_seq: u32 = 0;
+        let mut last_active = Instant::now() - Duration::from_secs(10);
+        let mut visible = false;
+        let mut cars_buf: [(f32, f32, f32, u32, u8); 36] = [(0.0, 0.0, 0.0, 0, 0); 36];
+
+        loop {
+            let mut msg: Msg = std::mem::zeroed();
+            while PeekMessageA(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageA(&msg);
+            }
+
+            let seq = safe_read_u32(MM_BSS_SEQ).unwrap_or(0);
+            if seq != last_seq && seq != 0 {
+                last_seq = seq;
+                last_active = Instant::now();
+            }
+
+            let is_racing = last_active.elapsed() < Duration::from_millis(220);
+            if is_racing {
+                if game_hwnd.is_null() || IsWindowVisible(game_hwnd) == 0 {
+                    game_hwnd = find_game_hwnd(my_pid);
+                }
+                let fg = GetForegroundWindow();
+                let mut fg_pid: u32 = 0;
+                if !fg.is_null() {
+                    GetWindowThreadProcessId(fg, &mut fg_pid);
+                }
+                let show_ok = !game_hwnd.is_null() && IsIconic(game_hwnd) == 0 && fg_pid == my_pid;
+                if show_ok {
+                    let count = safe_read_u32(MM_BSS_CNT).unwrap_or(0).min(36) as usize;
+                    let mut n_cars = 0usize;
+                    for i in 0..count {
+                        let base = MM_BSS_ITEMS + i * 16;
+                        if let (Some(sx), Some(sy), Some(ang), Some(role)) = (
+                            safe_read_f32(base),
+                            safe_read_f32(base + 4),
+                            safe_read_f32(base + 8),
+                            safe_read_u32(base + 12),
+                        ) {
+                            let (_tint, _sz, prio) = role_tint_and_size(role);
+                            cars_buf[n_cars] = (sx, sy, ang, role, prio);
+                            n_cars += 1;
+                        }
+                    }
+
+                    cars_buf[..n_cars].sort_by_key(|c| c.4);
+
+                    let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (MM_OVL_W * MM_OVL_H) as usize);
+                    pixels.fill(0);
+
+                    for &(sx, sy, ang, role, _prio) in &cars_buf[..n_cars] {
+                        let (tint, sz, _) = role_tint_and_size(role);
+                        blit_rotated_arrow(pixels, MM_OVL_W, MM_OVL_H, &sprite, sx, sy, ang, tint, sz);
+                    }
+
+                    let mut pt_dst = Point { x: 0, y: 0 };
+                    ClientToScreen(game_hwnd, &mut pt_dst);
+                    let pt_src = Point { x: 0, y: 0 };
+                    let sz_win = Size { cx: MM_OVL_W, cy: MM_OVL_H };
+                    let blend = BlendFunction {
+                        blend_op: AC_SRC_OVER,
+                        blend_flags: 0,
+                        source_constant_alpha: 255,
+                        alpha_format: AC_SRC_ALPHA,
+                    };
+                    if !visible {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        visible = true;
+                    }
+                    UpdateLayeredWindow(hwnd, screen_dc, &pt_dst, &sz_win, mem_dc, &pt_src, 0, &blend, ULW_ALPHA);
+                    SetWindowPos(hwnd, HWND_TOPMOST, pt_dst.x, pt_dst.y, MM_OVL_W, MM_OVL_H, SWP_NOACTIVATE);
+                } else if visible {
+                    ShowWindow(hwnd, SW_HIDE);
+                    visible = false;
+                }
+            } else if visible {
+                ShowWindow(hwnd, SW_HIDE);
+                visible = false;
+            }
+
+            thread::sleep(Duration::from_millis(16));
         }
     });
 }

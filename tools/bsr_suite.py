@@ -569,7 +569,7 @@ class BSRModSuite(tk.Tk):
         mm_row = ttk.Frame(grp_mm, style="Card.TFrame")
         mm_row.pack(fill="x", padx=10, pady=(8, 4))
         ttk.Radiobutton(
-            mm_row, text="Strzałki 8-kierunkowe (obracające się!)",
+            mm_row, text="Strzałki HD (płynny obrót 1° + plik .tga!)",
             variable=self.minimap_mode_var, value="arrows"
         ).pack(side="left", padx=(0, 14))
         ttk.Radiobutton(
@@ -683,12 +683,14 @@ class BSRModSuite(tk.Tk):
         self.ai_thr_var = tk.DoubleVar(value=0.95)
         self.ai_cor_var = tk.DoubleVar(value=1.08)
         self.ai_brk_var = tk.DoubleVar(value=0.88)
+        self.ai_agg_var = tk.DoubleVar(value=0.85)
         self.ai_norb_var = tk.BooleanVar(value=True)
 
         ai_specs = [
-            (self.ai_thr_var, "Min. limit gazu AI (OEM ~0.85):",           0.55, 1.00, 0.01, "{:.0%}"),
-            (self.ai_cor_var, "Prędkość AI w zakrętach (OEM 1.00x):",      0.75, 1.35, 0.02, "{:.2f}x"),
+            (self.ai_thr_var, "Min. limit gazu AI (OEM ~0.85):",             0.55, 1.00, 0.01, "{:.0%}"),
+            (self.ai_cor_var, "Prędkość AI w zakrętach (OEM 1.00x):",        0.75, 1.35, 0.02, "{:.2f}x"),
             (self.ai_brk_var, "Dystans hamowania (mniej = później hamuje):", 0.60, 1.30, 0.02, "{:.2f}x"),
+            (self.ai_agg_var, "Agresja w tłoku (100% = nie staje w korku!):", 0.00, 1.00, 0.05, "{:.0%}"),
         ]
         sf = ttk.Frame(tune_grp, style="Card.TFrame")
         sf.pack(fill="x", padx=10, pady=(8, 4))
@@ -735,8 +737,9 @@ class BSRModSuite(tk.Tk):
     def _refresh_ai_status(self):
         info = read_ai_summary(self.game_root)
         self.ai_status_var.set(
-            f"Śr. limit gazu: {info['throttle']:.0%}  |  Prędkość w zakrętach: {info['corner']:.2f}x  |  "
-            f"Gdy prowadzi (rubber-band): {info['ahead_corner']:.2f}x  |  Dystans hamowania: {info['brake']:.2f} m"
+            f"Gaz: {info['throttle']:.0%} | Zakręty: {info['corner']:.2f}x | "
+            f"Prowadzenie: {info['ahead_corner']:.2f}x | Hamowanie: {info['brake']:.2f}m | "
+            f"Dystans stop w tłoku: {info.get('stop_gap', 0.0):.2f}m"
         )
 
     def _apply_ai_preset(self, key: str):
@@ -744,6 +747,7 @@ class BSRModSuite(tk.Tk):
         self.ai_thr_var.set(cfg.throttle_floor)
         self.ai_cor_var.set(cfg.corner_scale)
         self.ai_brk_var.set(cfg.brake_dist_mul)
+        self.ai_agg_var.set(cfg.traffic_aggression)
         self.ai_norb_var.set(cfg.disable_rubberband)
         if key == "normal":
             n = restore_ai_oem(self.game_root)
@@ -758,6 +762,7 @@ class BSRModSuite(tk.Tk):
             corner_scale=self.ai_cor_var.get(),
             brake_dist_mul=self.ai_brk_var.get(),
             disable_rubberband=self.ai_norb_var.get(),
+            traffic_aggression=self.ai_agg_var.get(),
         )
         n = apply_ai_difficulty(self.game_root, cfg)
         self._refresh_ai_status()

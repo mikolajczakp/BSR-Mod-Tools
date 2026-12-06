@@ -89,21 +89,24 @@ MINIMAP_CAVE_PATCH  = bytes.fromhex(
     "8b 44 24 00 8b 4e 40 89 04 91 42 89 56 34 83 c4 0c "
     "8b 56 34 8b 44 24 4c e9 1b ff ff ff"
 )
-# 8-direction rotating minimap racing arrows cave @ 0x41B6CD (consts @ 0x41B8A0)
+# Smooth 1-degree HD minimap arrows telemetry cave @ 0x41B6CD:
+# Writes exact float (sx, sy, atan2_rad, role) for up to 36 cars into .data BSS @ 0x00526D40
+# so our Rust bamms.dll renders silky-smooth 60fps bilinear-rotated HD arrows from Data\minimap_arrow.tga!
 MINIMAP_ARROW_CAVE  = bytes.fromhex(
-    "50 d9 44 24 1c d8 25 48 d4 4c 00 e8 53 34 08 00 "
-    "50 d9 44 24 24 d8 25 48 d4 4c 00 e8 43 34 08 00 "
-    "50 8b 0f 85 c9 74 39 8b 49 1c 85 c9 74 32 "
+    "0f b6 c0 85 db 75 0a c7 05 44 6d 52 00 00 00 00 00 "
+    "8b 15 44 6d 52 00 83 fa 24 73 5e c1 e2 04 "
+    "89 82 54 6d 52 00 8b 44 24 18 89 82 48 6d 52 00 "
+    "8b 44 24 1c 89 82 4c 6d 52 00 "
+    "8b 0f 85 c9 74 2b 8b 49 1c 85 c9 74 24 "
     "d9 41 3c d8 4e 28 d9 41 38 d8 4e 24 "
-    "80 7e 18 00 75 08 d9 e0 d9 c9 d9 e0 d9 c9 d9 f3 "
-    "d8 0d a0 b8 41 00 d8 05 a4 b8 41 00 e8 08 34 08 00 "
-    "83 e0 07 eb 05 b8 06 00 00 00 "
-    "8b 56 34 83 fa 7e 73 22 02 44 24 08 8b 4e 38 88 04 11 "
-    "8b 44 24 04 8b 4e 3c 89 04 91 8b 44 24 00 8b 4e 40 89 04 91 "
-    "42 89 56 34 83 c4 0c 8b 56 34 8b 44 24 4c e9 47 ff ff ff"
+    "80 7e 18 00 75 08 d9 e0 d9 c9 d9 e0 d9 c9 "
+    "d9 f3 d9 9a 50 6d 52 00 eb 0a "
+    "c7 82 50 6d 52 00 00 00 00 00 "
+    "ff 05 44 6d 52 00 8d 43 01 3b 44 24 4c 75 06 "
+    "ff 05 40 6d 52 00 8b 56 34 8b 44 24 4c e9 50 ff ff ff"
 )
 OFF_ARROW_CONSTS    = 0x1B8A0
-ARROW_CONSTS_BYTES  = struct.pack("<ff", 4.0 / math.pi, 8.5)
+ARROW_CONSTS_BYTES  = b"\x90" * 8
 
 # bamms.dll offsets
 OFF_BAMMS_SQRT_ERR  = 0x91D80   # Original: DB 2D 80 DE 10 10 (fld NaN -> Fortran M6201 crash)
@@ -297,9 +300,70 @@ def _make_arrow_bitmap(angle_deg: float) -> list[list[int]]:
     return out
 
 
+def ensure_hd_arrow_tga(game_root: Path, overwrite: bool = False) -> Path:
+    """Create sleek anti-aliased 32x32 HD racing arrow TGA at Data\\minimap_arrow.tga (editable by user!)."""
+    tga_path = game_root / "Data" / "minimap_arrow.tga"
+    if tga_path.exists() and not overwrite:
+        return tga_path
+    w = h = 32
+    rgba = bytearray(w * h * 4)
+    poly_outer = [(13.8, 0.0), (-11.2, 11.2), (-6.2, 0.0), (-11.2, -11.2)]
+    poly_inner = [(10.2, 0.0), (-8.5, 7.6), (-3.8, 0.0), (-8.5, -7.6)]
+
+    def pt_in_poly(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
+        inside = False
+        n = len(poly)
+        for i in range(n):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % n]
+            if ((y1 > py) != (y2 > py)) and (px < (x2 - x1) * (py - y1) / (y2 - y1 + 1e-9) + x1):
+                inside = not inside
+        return inside
+
+    ss = 4
+    for y in range(h):
+        for x in range(w):
+            in_o = in_i = 0
+            for sy in range(ss):
+                for sx in range(ss):
+                    px = (x + (sx + 0.5) / ss) - 15.5
+                    py = (y + (sy + 0.5) / ss) - 15.5
+                    if pt_in_poly(px, py, poly_outer):
+                        in_o += 1
+                    if pt_in_poly(px, py, poly_inner):
+                        in_i += 1
+            ao = in_o / (ss * ss)
+            ai = in_i / (ss * ss)
+            if ao > 0.0:
+                v = int(20 * (1.0 - ai / ao) + 255 * (ai / ao))
+                a = int(round(ao * 255))
+                off = (y * w + x) * 4
+                rgba[off:off + 4] = bytes([v, v, v, a])
+
+    hdr = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 32, 0x28)
+    bgra = bytearray(w * h * 4)
+    for i in range(0, w * h * 4, 4):
+        bgra[i] = rgba[i + 2]
+        bgra[i + 1] = rgba[i + 1]
+        bgra[i + 2] = rgba[i]
+        bgra[i + 3] = rgba[i + 3]
+    tga_path.write_bytes(hdr + bgra)
+    return tga_path
+
+
 def upgrade_minimap_font(game_root: Path, mode: str = "numbers") -> list[Path]:
-    """Update font_minimap.fsp (Maps_high & Maps_low) for 'numbers', 'arrows', or 'oem'."""
+    """Update font_minimap.fsp (Maps_high & Maps_low) and Data\\minimap_arrow.tga for 'numbers', 'arrows', or 'oem'."""
     updated: list[Path] = []
+    if mode == "arrows":
+        updated.append(ensure_hd_arrow_tga(game_root, overwrite=False))
+        # Restore OEM font_minimap.fsp so Time Trial icons stay crisp while HD overlay draws arrows!
+        for sub in ("Maps_high", "Maps_low"):
+            src = game_root / "!Backup_oem" / "Data" / sub / "font_minimap.fsp"
+            dst = game_root / "Data" / sub / "font_minimap.fsp"
+            if src.exists():
+                shutil.copy2(src, dst)
+                updated.append(dst)
+        return updated
     if mode == "oem":
         for sub in ("Maps_high", "Maps_low"):
             src = game_root / "!Backup_oem" / "Data" / sub / "font_minimap.fsp"
