@@ -1,11 +1,11 @@
-"""BSR 2D Track & Starting Grid Editor (*_meta.fso).
+"""BSR 2D Track & Starting Grid Editor v2 (*_meta.fso).
 
 Visual top-down editor for Big Scale Racing track metadata:
-  - Renders track borders (aisl/aisr), AI racing line (aii01), checkpoints, and all 24 grid positions.
-  - Click & drag any gridpos (1..24) to move it; adjust heading angle with slider or Q/E.
-  - 'Auto-Siatka F1 (24 pola)' automatically places all 24 cars in a clean 2-column
-    staggered F1 starting grid along the AI racing line!
-  - Saves directly to Data/Tracks/<track>_meta.fso (with 1-click restore from !Backup_oem).
+  - Draws every grid slot as a real 1:5 RC car hitbox rectangle (0.95m x 0.48m)
+    with a forward arrow, highlighting overlapping/colliding cars in RED!
+  - Mouse Wheel = Zoom in/out, Right-Click Drag = Pan, Left-Click Drag = Move car.
+  - Direction-aware 'Auto-Siatka F1' works on BOTH Normal and Reverse tracks!
+  - 'Rozszerz do 32 pól' expands *_meta.fso natively from 24 -> 32 gridpos!
 """
 
 import math
@@ -15,7 +15,7 @@ import struct
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from bsr_reverse import _parse_meta_fso, restore_track_meta
+from bsr_reverse import _parse_meta_fso, expand_gridpos_to_32, restore_track_meta
 
 BG_DARK = "#181a22"
 BG_CARD = "#232632"
@@ -23,6 +23,10 @@ FG_TEXT = "#ebedf5"
 ACCENT = "#3b9eff"
 GREEN = "#27ae60"
 RED = "#c0392b"
+
+# Real 1:5 scale RC car hitbox dimensions (meters)
+CAR_LEN = 0.95
+CAR_WID = 0.48
 
 TRACK_LIST = [
     ("real80", "Real80"),
@@ -41,7 +45,6 @@ def _read_xyz_list(buf: bytes, v_start: int, nv: int) -> list[tuple[float, float
 
 
 def _write_seg6(buf: bytearray, v_start: int, x0: float, y0: float, z0: float, x1: float, y1: float, z1: float) -> None:
-    """Write a 6-vertex BSR segment [A, A, 1/3, B, 2/3, B]."""
     p1 = (x0 + (x1 - x0) / 3.0, y0 + (y1 - y0) / 3.0, z0 + (z1 - z0) / 3.0)
     p2 = (x0 + 2.0 * (x1 - x0) / 3.0, y0 + 2.0 * (y1 - y0) / 3.0, z0 + 2.0 * (z1 - z0) / 3.0)
     pts = [(x0, y0, z0), (x0, y0, z0), p1, (x1, y1, z1), p2, (x1, y1, z1)]
@@ -49,63 +52,106 @@ def _write_seg6(buf: bytearray, v_start: int, x0: float, y0: float, z0: float, x
         struct.pack_into("<3f", buf, v_start + i * 12, x, y, z)
 
 
+def _car_corners(mx: float, my: float, angle_deg: float) -> list[tuple[float, float]]:
+    """Return 4 world-space corners of the car hitbox rectangle."""
+    rad = math.radians(angle_deg)
+    fx, fy = math.cos(rad) * (CAR_LEN / 2.0), math.sin(rad) * (CAR_LEN / 2.0)
+    rx, ry = math.sin(rad) * (CAR_WID / 2.0), -math.cos(rad) * (CAR_WID / 2.0)
+    return [
+        (mx + fx - rx, my + fy - ry),  # front-left
+        (mx + fx + rx, my + fy + ry),  # front-right
+        (mx - fx + rx, my - fy + ry),  # rear-right
+        (mx - fx - rx, my - fy - ry),  # rear-left
+    ]
+
+
+def _boxes_overlap(a: dict, b: dict) -> bool:
+    """Fast SAT overlap check between two oriented car hitbox rectangles."""
+    # Broad phase
+    if (a["mx"] - b["mx"]) ** 2 + (a["my"] - b["my"]) ** 2 > (CAR_LEN * 1.15) ** 2:
+        return False
+    ca = _car_corners(a["mx"], a["my"], a["angle"])
+    cb = _car_corners(b["mx"], b["my"], b["angle"])
+    for poly in (ca, cb):
+        for i in range(2):
+            p1, p2 = poly[i], poly[i + 1]
+            ax, ay = -(p2[1] - p1[1]), (p2[0] - p1[0])
+            pa = [p[0] * ax + p[1] * ay for p in ca]
+            pb = [p[0] * ax + p[1] * ay for p in cb]
+            if max(pa) < min(pb) or max(pb) < min(pa):
+                return False
+    return True
+
+
 class TrackEditorWindow(tk.Toplevel):
     def __init__(self, master, game_root: Path, initial_track: str = "real80"):
         super().__init__(master)
         self.game_root = game_root
-        self.title("BSR 2D Track & Grid Editor")
-        self.geometry("1040x720")
+        self.title("BSR 2D Track & Grid Editor v2 (Hitbox + 32 pola)")
+        self.geometry("1100x740")
         self.configure(bg=BG_DARK)
 
         self.buf = bytearray()
         self.borders: list[list[tuple[float, float, float]]] = []
         self.ai_line: list[tuple[float, float, float]] = []
         self.checkpoints: list[tuple[int, int, list[tuple[float, float, float]]]] = []
-        self.grids: list[dict] = []  # {num, vs, nv, mx, my, z, angle, half_len}
+        self.grids: list[dict] = []
         self.selected_grid: int | None = None
         self.dragging = False
+        self.panning = False
+        self._pan_last = (0, 0)
 
-        # World -> Canvas transform
         self.scale = 10.0
-        self.cx_off = 380.0
-        self.cy_off = 320.0
+        self.cx_off = 400.0
+        self.cy_off = 340.0
+        self._did_initial_fit = False
 
         self._build_ui(initial_track)
         self.load_track(initial_track)
 
     def _build_ui(self, initial_track: str):
-        # Top toolbar
         top = tk.Frame(self, bg=BG_CARD, pady=8, padx=10)
         top.pack(fill="x")
 
         tk.Label(top, text="Tor:", bg=BG_CARD, fg=FG_TEXT, font=("Segoe UI", 10, "bold")).pack(side="left")
         self.track_var = tk.StringVar(value=initial_track)
         cmb = ttk.Combobox(
-            top, textvariable=self.track_var, state="readonly", width=18,
+            top, textvariable=self.track_var, state="readonly", width=15,
             values=[k for k, _ in TRACK_LIST]
         )
-        cmb.pack(side="left", padx=(6, 14))
+        cmb.pack(side="left", padx=(6, 10))
         cmb.bind("<<ComboboxSelected>>", lambda _e: self.load_track(self.track_var.get()))
 
         tk.Button(
-            top, text="Auto-Siatka F1 (24 pola wzdłuż toru)", bg=ACCENT, fg="white",
-            relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5,
+            top, text="Auto-Siatka F1 (wzdłuż AI)", bg=ACCENT, fg="white",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=5,
             command=self._auto_align_grid
-        ).pack(side="left", padx=4)
+        ).pack(side="left", padx=3)
+
+        tk.Button(
+            top, text="Rozszerz do 32 pól", bg="#8e44ad", fg="white",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=5,
+            command=self._expand_to_32
+        ).pack(side="left", padx=3)
+
+        tk.Button(
+            top, text="Dopasuj widok", bg="#3d4254", fg="white",
+            relief="flat", font=("Segoe UI", 9), padx=10, pady=5,
+            command=self._fit_view
+        ).pack(side="left", padx=3)
 
         tk.Button(
             top, text="Zapisz *_meta.fso", bg=GREEN, fg="white",
-            relief="flat", font=("Segoe UI", 9, "bold"), padx=14, pady=5,
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5,
             command=self._save_track
-        ).pack(side="left", padx=4)
+        ).pack(side="left", padx=3)
 
         tk.Button(
             top, text="Przywróć oryginał", bg=RED, fg="white",
-            relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5,
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=5,
             command=self._restore_track
-        ).pack(side="right", padx=4)
+        ).pack(side="right", padx=3)
 
-        # Main split: Canvas left + Inspector right
         body = tk.Frame(self, bg=BG_DARK)
         body.pack(fill="both", expand=True, padx=10, pady=8)
 
@@ -114,57 +160,74 @@ class TrackEditorWindow(tk.Toplevel):
         self.canvas.bind("<Button-1>", self._on_click)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
-        self.canvas.bind("<Configure>", lambda _e: self._fit_view())
+        self.canvas.bind("<Button-3>", self._on_pan_start)
+        self.canvas.bind("<B3-Motion>", self._on_pan_move)
+        self.canvas.bind("<ButtonRelease-3>", self._on_pan_end)
+        self.canvas.bind("<MouseWheel>", self._on_zoom)
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
 
-        # Right panel
-        side = tk.Frame(body, bg=BG_CARD, width=250, padx=12, pady=10)
+        side = tk.Frame(body, bg=BG_CARD, width=260, padx=12, pady=10)
         side.pack(side="right", fill="y", padx=(10, 0))
         side.pack_propagate(False)
 
         tk.Label(side, text="Wybrane pole startowe", bg=BG_CARD, fg=ACCENT, font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        self.sel_lbl = tk.Label(side, text="Kliknij pole 1..24 na mapie", bg=BG_CARD, fg=FG_TEXT, font=("Segoe UI", 9))
-        self.sel_lbl.pack(anchor="w", pady=(4, 10))
+        self.sel_lbl = tk.Label(side, text="Kliknij prostokąt 1..32", bg=BG_CARD, fg=FG_TEXT, font=("Segoe UI", 9))
+        self.sel_lbl.pack(anchor="w", pady=(4, 6))
+
+        self.overlap_lbl = tk.Label(side, text="Kolizje hitboxów: 0", bg=BG_CARD, fg="#8ce0a0", font=("Segoe UI", 9, "bold"))
+        self.overlap_lbl.pack(anchor="w", pady=(0, 10))
 
         tk.Label(side, text="Kąt obrotu (stopnie):", bg=BG_CARD, fg=FG_TEXT).pack(anchor="w")
         self.angle_var = tk.DoubleVar(value=0.0)
-        self.angle_scale = tk.Scale(
+        tk.Scale(
             side, variable=self.angle_var, from_=0, to=360, resolution=1,
-            orient="horizontal", length=220, bg=BG_CARD, fg=FG_TEXT,
+            orient="horizontal", length=230, bg=BG_CARD, fg=FG_TEXT,
             troughcolor="#3a3f52", activebackground=ACCENT, highlightthickness=0,
             command=self._on_angle_change,
-        )
-        self.angle_scale.pack(anchor="w", pady=(2, 10))
+        ).pack(anchor="w", pady=(2, 8))
 
         tk.Button(
             side, text="Obróć wybrane o 180°", bg="#3d4254", fg="white", relief="flat",
             padx=10, pady=5, command=self._flip_selected_180
-        ).pack(fill="x", pady=4)
+        ).pack(fill="x", pady=3)
 
-        tk.Label(side, text="Rozstaw Auto-Siatki F1:", bg=BG_CARD, fg=ACCENT, font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(16, 4))
-        tk.Label(side, text="Odstęp między rzędami (m):", bg=BG_CARD, fg=FG_TEXT).pack(anchor="w")
-        self.row_spacing_var = tk.DoubleVar(value=2.0)
+        tk.Label(side, text="Ustawienia Auto-Siatki F1:", bg=BG_CARD, fg=ACCENT, font=("Segoe UI", 9, "bold")).pack(anchor="w", pady=(14, 4))
+        tk.Label(side, text="Odstęp wzdłuż toru (m):", bg=BG_CARD, fg=FG_TEXT).pack(anchor="w")
+        self.row_spacing_var = tk.DoubleVar(value=1.6)
         tk.Scale(
-            side, variable=self.row_spacing_var, from_=1.2, to=4.0, resolution=0.1,
-            orient="horizontal", length=220, bg=BG_CARD, fg=FG_TEXT,
+            side, variable=self.row_spacing_var, from_=1.0, to=4.0, resolution=0.1,
+            orient="horizontal", length=230, bg=BG_CARD, fg=FG_TEXT,
             troughcolor="#3a3f52", activebackground=ACCENT, highlightthickness=0,
         ).pack(anchor="w")
 
-        tk.Label(side, text="Szerokość 2 kolumn (m):", bg=BG_CARD, fg=FG_TEXT).pack(anchor="w", pady=(6, 0))
-        self.col_offset_var = tk.DoubleVar(value=0.9)
+        tk.Label(side, text="Rozstaw 2 kolumn (±m):", bg=BG_CARD, fg=FG_TEXT).pack(anchor="w", pady=(6, 0))
+        self.col_offset_var = tk.DoubleVar(value=0.7)
         tk.Scale(
-            side, variable=self.col_offset_var, from_=0.4, to=2.5, resolution=0.1,
-            orient="horizontal", length=220, bg=BG_CARD, fg=FG_TEXT,
+            side, variable=self.col_offset_var, from_=0.3, to=2.0, resolution=0.05,
+            orient="horizontal", length=230, bg=BG_CARD, fg=FG_TEXT,
             troughcolor="#3a3f52", activebackground=ACCENT, highlightthickness=0,
         ).pack(anchor="w")
 
         tk.Label(
             side,
-            text="\nLegenda:\n• Szare linie: krawędzie toru\n• Cyjan: linia jazdy AI\n• Zielone: checkpointy (CP1..N)\n• Pomarańczowe strzałki: pola 1..24\n\nPrzeciągnij myszką dowolne pole,\naby je przestawić!",
+            text="\nSterowanie i legenda:\n"
+                 "• Lewy klik + przeciągnij: przesuń auto\n"
+                 "• Prawy klik + przeciągnij: przesuń mapę\n"
+                 "• Kółko myszy: przybliż / oddal (Zoom)\n"
+                 "• Prostokąt = realny hitbox auta (0.95×0.48m)\n"
+                 "• CZERWONY = auta na siebie nachodzą!\n"
+                 "• Wskazówka: ustaw ręcznie pole #1,\n"
+                 "  a potem kliknij 'Auto-Siatka F1'!",
             bg=BG_CARD, fg="#a0a8bd", justify="left", font=("Segoe UI", 8)
-        ).pack(anchor="w", pady=(14, 0))
+        ).pack(anchor="w", pady=(12, 0))
 
         self.status_var = tk.StringVar(value="Gotowy.")
         tk.Label(self, textvariable=self.status_var, bg=BG_DARK, fg="#8ce0a0", anchor="w", padx=12, pady=4).pack(fill="x")
+
+    def _on_canvas_configure(self, _event):
+        if not self._did_initial_fit and self.borders:
+            self._did_initial_fit = True
+            self._fit_view()
 
     def load_track(self, track: str):
         p = self.game_root / "Data" / "Tracks" / f"{track}_meta.fso"
@@ -208,6 +271,7 @@ class TrackEditorWindow(tk.Toplevel):
 
         self.grids.sort(key=lambda g: g["num"])
         self.checkpoints.sort(key=lambda c: c[0])
+        self._did_initial_fit = True
         self._fit_view()
         self.status_var.set(f"Wczytano {track}_meta.fso ({len(self.grids)} pól startowych, {len(self.checkpoints)} bramek).")
 
@@ -243,7 +307,6 @@ class TrackEditorWindow(tk.Toplevel):
 
     def redraw(self):
         self.canvas.delete("all")
-        # Borders
         for b in self.borders:
             if len(b) >= 2:
                 coords = []
@@ -251,14 +314,12 @@ class TrackEditorWindow(tk.Toplevel):
                     coords.extend(self._w2c(p[0], p[1]))
                 self.canvas.create_line(*coords, fill="#5a6278", width=2)
 
-        # AI line
         if len(self.ai_line) >= 2:
             coords = []
             for p in self.ai_line:
                 coords.extend(self._w2c(p[0], p[1]))
             self.canvas.create_line(*coords, fill="#227799", width=1, dash=(4, 3))
 
-        # Checkpoints
         for num, _vs, pts in self.checkpoints:
             x0, y0 = self._w2c(pts[0][0], pts[0][1])
             x1, y1 = self._w2c(pts[3][0], pts[3][1])
@@ -266,22 +327,72 @@ class TrackEditorWindow(tk.Toplevel):
             self.canvas.create_line(x0, y0, x1, y1, fill=color, width=3 if num == 1 else 2)
             self.canvas.create_text((x0 + x1) / 2, (y0 + y1) / 2 - 8, text=f"CP{num}", fill=color, font=("Segoe UI", 8, "bold"))
 
-        # Grid positions
+        # Check hitbox overlaps between all cars
+        colliding: set[int] = set()
+        for i in range(len(self.grids)):
+            for j in range(i + 1, len(self.grids)):
+                if _boxes_overlap(self.grids[i], self.grids[j]):
+                    colliding.add(i)
+                    colliding.add(j)
+
+        if colliding:
+            self.overlap_lbl.configure(text=f"UWAGA! Kolizje hitboxów: {len(colliding)} aut!", fg="#ff6b6b")
+        else:
+            self.overlap_lbl.configure(text="Kolizje hitboxów: 0 (Czysto!)", fg="#8ce0a0")
+
+        # Draw each grid slot as a real car hitbox rectangle + direction arrow
         for idx, g in enumerate(self.grids):
-            rad = math.radians(g["angle"])
-            dx = math.cos(rad) * max(g["half_len"], 0.6)
-            dy = math.sin(rad) * max(g["half_len"], 0.6)
-            x0, y0 = self._w2c(g["mx"] - dx, g["my"] - dy)
-            x1, y1 = self._w2c(g["mx"] + dx, g["my"] + dy)
+            corners_w = _car_corners(g["mx"], g["my"], g["angle"])
+            poly_c = []
+            for wx, wy in corners_w:
+                poly_c.extend(self._w2c(wx, wy))
+
             is_sel = (idx == self.selected_grid)
-            col = "#ff4757" if is_sel else "#ffa502"
-            self.canvas.create_line(x0, y0, x1, y1, fill=col, width=3 if is_sel else 2, arrow=tk.LAST, arrowshape=(8, 10, 4))
+            is_col = (idx in colliding)
+            fill_col = "#c0392b" if is_col else ("#2980b9" if is_sel else "#2c3e50")
+            out_col = "#ff4757" if is_col else ("#ffffff" if is_sel else "#ffa502")
+            self.canvas.create_polygon(*poly_c, fill=fill_col, outline=out_col, width=2)
+
+            # Forward arrow from rear-center to front-center
+            rad = math.radians(g["angle"])
+            dx = math.cos(rad) * (CAR_LEN * 0.45)
+            dy = math.sin(rad) * (CAR_LEN * 0.45)
+            x0, y0 = self._w2c(g["mx"] - dx * 0.6, g["my"] - dy * 0.6)
+            x1, y1 = self._w2c(g["mx"] + dx * 1.15, g["my"] + dy * 1.15)
+            self.canvas.create_line(x0, y0, x1, y1, fill="#ffd32a" if not is_col else "#ffffff", width=2, arrow=tk.LAST, arrowshape=(7, 9, 3))
+
             mx, my = self._w2c(g["mx"], g["my"])
-            self.canvas.create_text(mx, my - 10, text=str(g["num"]), fill="#ffffff" if is_sel else "#ffd380", font=("Segoe UI", 8, "bold"))
+            self.canvas.create_text(mx, my, text=str(g["num"]), fill="#ffffff", font=("Segoe UI", 8, "bold"))
+
+    def _on_zoom(self, event):
+        factor = 1.18 if event.delta > 0 else (1.0 / 1.18)
+        new_scale = max(2.0, min(160.0, self.scale * factor))
+        wx, wy = self._c2w(event.x, event.y)
+        self.scale = new_scale
+        self.cx_off = event.x - wx * self.scale
+        self.cy_off = event.y + wy * self.scale
+        self.redraw()
+
+    def _on_pan_start(self, event):
+        self.panning = True
+        self._pan_last = (event.x, event.y)
+
+    def _on_pan_move(self, event):
+        if not self.panning:
+            return
+        dx = event.x - self._pan_last[0]
+        dy = event.y - self._pan_last[1]
+        self._pan_last = (event.x, event.y)
+        self.cx_off += dx
+        self.cy_off += dy
+        self.redraw()
+
+    def _on_pan_end(self, _event):
+        self.panning = False
 
     def _on_click(self, event):
         best_i = None
-        best_d = 18.0
+        best_d = max(16.0, CAR_LEN * self.scale * 0.6)
         for idx, g in enumerate(self.grids):
             gx, gy = self._w2c(g["mx"], g["my"])
             d = math.hypot(event.x - gx, event.y - gy)
@@ -295,7 +406,7 @@ class TrackEditorWindow(tk.Toplevel):
             self.angle_var.set(round(g["angle"]))
             self.dragging = True
         else:
-            self.sel_lbl.configure(text="Kliknij pole 1..24 na mapie")
+            self.sel_lbl.configure(text="Kliknij prostokąt 1..32")
         self.redraw()
 
     def _on_drag(self, event):
@@ -325,20 +436,36 @@ class TrackEditorWindow(tk.Toplevel):
         self.redraw()
 
     def _auto_align_grid(self):
-        """Place all 24 cars in a clean 2-column staggered F1 grid walking backwards along AI line."""
+        """Direction-aware F1 grid placement along AI line (works for BOTH Normal & Reverse!)."""
         if len(self.ai_line) < 10 or not self.grids:
             messagebox.showwarning("Brak linii AI", "Nie znaleziono linii AI (aii01) na tym torze.")
             return
 
-        # Find point on AI line closest to current gridpos01
-        g0 = self.grids[0]
-        n_ai = len(self.ai_line)
-        start_idx = min(
-            range(n_ai),
-            key=lambda i: (self.ai_line[i][0] - g0["mx"]) ** 2 + (self.ai_line[i][1] - g0["my"]) ** 2
-        )
+        # Deduplicate consecutive identical points on AI line
+        pts = [self.ai_line[0]]
+        for p in self.ai_line[1:]:
+            if math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) > 0.05:
+                pts.append(p)
+        n_ai = len(pts)
 
-        # Build cumulative distance walking BACKWARDS along AI line from start_idx
+        # Match gridpos01 by BOTH closest position AND matching heading direction!
+        g0 = self.grids[0]
+        g0_rad = math.radians(g0["angle"])
+        g0_fx, g0_fy = math.cos(g0_rad), math.sin(g0_rad)
+
+        def score_idx(i: int) -> float:
+            p = pts[i]
+            nxt = pts[(i + 1) % n_ai]
+            prv = pts[(i - 1) % n_ai]
+            tx, ty = nxt[0] - prv[0], nxt[1] - prv[1]
+            ln = math.hypot(tx, ty) or 1.0
+            dot = (tx / ln) * g0_fx + (ty / ln) * g0_fy
+            dist = math.hypot(p[0] - g0["mx"], p[1] - g0["my"])
+            # Strongly penalize opposite-direction legs of hairpins
+            return dist + (0.0 if dot > 0.0 else 50.0)
+
+        start_idx = min(range(n_ai), key=score_idx)
+
         row_step = self.row_spacing_var.get()
         col_off = self.col_offset_var.get()
 
@@ -347,37 +474,54 @@ class TrackEditorWindow(tk.Toplevel):
             cur = start_idx
             for _ in range(n_ai * 2):
                 prv = (cur - 1) % n_ai
-                p_cur = self.ai_line[cur]
-                p_prv = self.ai_line[prv]
+                p_cur = pts[cur]
+                p_prv = pts[prv]
                 seg = math.hypot(p_prv[0] - p_cur[0], p_prv[1] - p_cur[1])
                 if seg >= rem and seg > 1e-5:
                     t = rem / seg
                     x = p_cur[0] + (p_prv[0] - p_cur[0]) * t
                     y = p_cur[1] + (p_prv[1] - p_cur[1]) * t
                     z = p_cur[2] + (p_prv[2] - p_cur[2]) * t
-                    # Forward tangent points from prv -> cur!
-                    tx = (p_cur[0] - p_prv[0]) / seg
-                    ty = (p_cur[1] - p_prv[1]) / seg
-                    return x, y, z, tx, ty
+                    # Smoothed forward tangent over +-2 points along AI line
+                    p_ahead = pts[(cur + 2) % n_ai]
+                    p_behind = pts[(prv - 2) % n_ai]
+                    tx = p_ahead[0] - p_behind[0]
+                    ty = p_ahead[1] - p_behind[1]
+                    tlen = math.hypot(tx, ty) or 1.0
+                    return x, y, z, tx / tlen, ty / tlen
                 rem -= seg
                 cur = prv
-            p = self.ai_line[start_idx]
-            return p[0], p[1], p[2], 1.0, 0.0
+            p = pts[start_idx]
+            return p[0], p[1], p[2], g0_fx, g0_fy
 
         for idx, g in enumerate(self.grids):
-            # Staggered F1 grid: car 0 at 0m left, car 1 at 0.5*step right, car 2 at 1.0*step left...
+            # Clean staggered 2-column F1 grid: even=left, odd=right, half-row stagger
             dist = idx * (row_step * 0.65)
             side = -col_off if (idx % 2 == 0) else col_off
             x, y, z, tx, ty = sample_back(dist)
-            # Perpendicular right vector = (ty, -tx)
-            px, py = x + ty * side, y - tx * side
-            g["mx"] = px
-            g["my"] = py
+            g["mx"] = x + ty * side
+            g["my"] = y - tx * side
             g["z"] = z
             g["angle"] = math.degrees(math.atan2(ty, tx)) % 360.0
 
         self.redraw()
-        self.status_var.set("Ułożono równą 2-rzędową siatkę F1 dla wszystkich 24 pól wzdłuż linii AI! Kliknij 'Zapisz'.")
+        self.status_var.set(f"Ułożono równą siatkę F1 dla {len(self.grids)} pól wzdłuż linii AI! Kliknij 'Zapisz'.")
+
+    def _expand_to_32(self):
+        t = self.track_var.get()
+        p = self.game_root / "Data" / "Tracks" / f"{t}_meta.fso"
+        if len(self.grids) >= 32:
+            messagebox.showinfo("Już ma 32 pola", f"{t}_meta.fso ma już {len(self.grids)} pól startowych!")
+            return
+        try:
+            # Save current edits first, then expand to 32, then auto-align and reload
+            self._save_track()
+            count = expand_gridpos_to_32(p)
+            self.load_track(t)
+            self._auto_align_grid()
+            self.status_var.set(f"Rozszerzono {t}_meta.fso do {count} pól startowych! Kliknij 'Zapisz *_meta.fso'.")
+        except Exception as e:
+            messagebox.showerror("Błąd rozszerzania", str(e))
 
     def _save_track(self):
         for g in self.grids:
@@ -391,7 +535,7 @@ class TrackEditorWindow(tk.Toplevel):
             )
         p = self.game_root / "Data" / "Tracks" / f"{self.track_var.get()}_meta.fso"
         p.write_bytes(self.buf)
-        self.status_var.set(f"Zapisano zmiany w {p.name}!")
+        self.status_var.set(f"Zapisano zmiany ({len(self.grids)} pól) w {p.name}!")
 
     def _restore_track(self):
         t = self.track_var.get()
