@@ -275,8 +275,9 @@ const VA_SR_AFTER_OPP: usize = 0x0043_1E02;
 const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
 const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
 const VA_RACE_REMOVE_PLAYER: usize = 0x0045_3C50;
-const VA_RACE_UPDATE_END: usize = 0x0045_6CC0;
-const VA_CALL_RACE_UPDATE_END: usize = 0x0043_E296;
+const VA_RACE_FRAME_PRE: usize = 0x0045_69E0;
+const VA_CALL_RACE_FRAME_PRE: usize = 0x0043_D9DC;
+const VA_CUR_CAR_PHYSICS: usize = 0x0051_6178;
 const VA_HUD_DRAW: usize = 0x0045_8980;
 const VA_CALL_HUD_DRAW: usize = 0x0043_D776;
 const VA_QR_ADD_AI_1: usize = 0x0043_9F5F;
@@ -334,6 +335,7 @@ static DISP_ITEM_FILTER: AtomicUsize = AtomicUsize::new(0);
 
 static LAST_DOTS_FLIPPED_RACE: AtomicUsize = AtomicUsize::new(0);
 static PLAYER1_OBJ: AtomicUsize = AtomicUsize::new(0);
+static PLAYER1_PHYS: AtomicUsize = AtomicUsize::new(0);
 static PLAYER1_MODEL_DATA: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_RACE_PTR: AtomicUsize = AtomicUsize::new(0);
 static SPAWN_QUEUE: OnceLock<Mutex<Vec<(usize, usize, usize)>>> = OnceLock::new();
@@ -344,6 +346,7 @@ struct EliminatorState {
     next_elim_sec: f32,
     banner_until_sec: f32,
     last_elapsed_sec: f32,
+    go_logged: bool,
     eliminated_models: HashSet<usize>,
     player_out: bool,
     player_won: bool,
@@ -358,6 +361,7 @@ impl Default for EliminatorState {
             next_elim_sec: 20.0,
             banner_until_sec: 0.0,
             last_elapsed_sec: 0.0,
+            go_logged: false,
             eliminated_models: HashSet::new(),
             player_out: false,
             player_won: false,
@@ -792,21 +796,17 @@ unsafe extern "fastcall" fn hook_qr_queue_ai(
     1
 }
 
-unsafe fn resolve_player_model_data(player_obj: usize) -> usize {
+unsafe fn resolve_player_phys(player_obj: usize) -> usize {
     if player_obj < 0x10000 {
         return 0;
     }
-    // Check both [player + 0x00] (Car*) and [player + 0x34] (Car*) -> [Car + 0xC8] (CarPhysics*) -> [Phys + 0x390] (model_data)
-    for car_off in [0x00usize, 0x34usize] {
+    // [Player + 0x34] -> Car*, [Car + 0xC8] -> CarPhysics* (matches [0x00516178] during bamms_CallModel!)
+    for car_off in [0x34usize, 0x00usize] {
         if let Some(car) = safe_read_u32(player_obj + car_off) {
             if car >= 0x10000 {
                 if let Some(phys) = safe_read_u32(car as usize + 0xC8) {
                     if phys >= 0x10000 {
-                        if let Some(md) = safe_read_u32(phys as usize + 0x390) {
-                            if md >= 0x10000 {
-                                return md as usize;
-                            }
-                        }
+                        return phys as usize;
                     }
                 }
             }
@@ -816,7 +816,7 @@ unsafe fn resolve_player_model_data(player_obj: usize) -> usize {
 }
 
 type RaceRemovePlayerFn = unsafe extern "fastcall" fn(usize, usize, usize);
-type RaceUpdateEndFn = unsafe extern "fastcall" fn(usize, usize, f32);
+type RaceFramePreFn = unsafe extern "fastcall" fn(usize, usize);
 type HudDrawFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
 
 unsafe fn read_player_name(player: usize) -> String {
@@ -854,6 +854,7 @@ unsafe fn reset_eliminator(race: usize, total_cars: usize) {
             next_elim_sec: 20.0,
             banner_until_sec: 0.0,
             last_elapsed_sec: 0.0,
+            go_logged: false,
             eliminated_models: HashSet::new(),
             player_out: false,
             player_won: false,
@@ -911,6 +912,14 @@ unsafe fn tick_eliminator_frame(race: usize) {
         st.last_elapsed_sec = elapsed;
         st.active_cars = cp_count;
 
+        if elapsed >= 0.5 && !st.go_logged {
+            st.go_logged = true;
+            log_debug(&format!(
+                "[Eliminator] Race GO! elapsed={:.2}s active={} first_elim={:.1}s",
+                elapsed, cp_count, st.next_elim_sec
+            ));
+        }
+
         if st.player_won || st.player_out || elapsed < 0.5 || elapsed < st.next_elim_sec {
             return;
         }
@@ -926,7 +935,7 @@ unsafe fn tick_eliminator_frame(race: usize) {
         // Find live car in CheckpointMgr with WORST (highest) race position [entry + 0xA4]
         let mut worst_pos = 0u32;
         let mut worst_player = 0usize;
-        let mut worst_md = 0usize;
+        let mut worst_phys = 0usize;
         for i in 0..cp_count {
             let Some(entry_u32) = safe_read_u32(entries_arr_u32 as usize + i * 4) else { continue };
             let entry = entry_u32 as usize;
@@ -946,7 +955,7 @@ unsafe fn tick_eliminator_frame(race: usize) {
             if pos >= worst_pos {
                 worst_pos = pos;
                 worst_player = pl;
-                worst_md = resolve_player_model_data(pl);
+                worst_phys = resolve_player_phys(pl);
             }
         }
 
@@ -955,13 +964,11 @@ unsafe fn tick_eliminator_frame(race: usize) {
             return;
         }
 
-        let is_p1 = (p1_obj != 0 && worst_player == p1_obj) || (p1_md != 0 && worst_md == p1_md);
+        let p1_phys = PLAYER1_PHYS.load(Ordering::Relaxed);
+        let is_p1 = (p1_obj != 0 && worst_player == p1_obj) || (p1_phys != 0 && worst_phys == p1_phys);
         let remaining = cp_count.saturating_sub(1);
         if is_p1 {
             st.player_out = true;
-            if worst_md != 0 {
-                st.eliminated_models.insert(worst_md);
-            }
             if p1_md != 0 {
                 st.eliminated_models.insert(p1_md);
             }
@@ -973,8 +980,6 @@ unsafe fn tick_eliminator_frame(race: usize) {
             let driver = read_player_name(worst_player);
             if player_in_race_list(race, worst_player) {
                 to_remove_player = worst_player;
-            } else if worst_md != 0 {
-                st.eliminated_models.insert(worst_md);
             }
             st.active_cars = remaining;
             if remaining <= 1 {
@@ -1003,10 +1008,10 @@ unsafe fn tick_eliminator_frame(race: usize) {
     }
 }
 
-unsafe extern "fastcall" fn hook_race_tick(race: usize, _edx: usize, dt: f32) {
-    let orig: RaceUpdateEndFn = std::mem::transmute(VA_RACE_UPDATE_END);
-    orig(race, 0, dt);
+unsafe extern "fastcall" fn hook_race_frame_pre(race: usize, _edx: usize) {
     tick_eliminator_frame(race);
+    let orig: RaceFramePreFn = std::mem::transmute(VA_RACE_FRAME_PRE);
+    orig(race, 0);
 }
 
 unsafe extern "fastcall" fn hook_hud_draw(hud: usize, _edx: usize, a1: usize, a2: usize) {
@@ -1066,9 +1071,10 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
 
     CURRENT_RACE_PTR.store(race, Ordering::Relaxed);
     PLAYER1_OBJ.store(player, Ordering::Relaxed);
-    let p1_md = resolve_player_model_data(player);
-    PLAYER1_MODEL_DATA.store(p1_md, Ordering::Relaxed);
-    log_debug(&format!("[BSR Mod] Player1=0x{:08X} -> model_data=0x{:08X}", player, p1_md));
+    let p1_phys = resolve_player_phys(player);
+    PLAYER1_PHYS.store(p1_phys, Ordering::Relaxed);
+    PLAYER1_MODEL_DATA.store(0, Ordering::Relaxed);
+    log_debug(&format!("[BSR Mod] Player1=0x{:08X} -> CarPhysics=0x{:08X}", player, p1_phys));
 
     reset_eliminator(race, total);
     let want_rev = IN_GAME_REVERSE.load(Ordering::Relaxed) != 0;
@@ -1726,7 +1732,7 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_AI_2, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
     patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
-    patch_rel32(VA_CALL_RACE_UPDATE_END, 0xE8, hook_race_tick as *const () as usize);
+    patch_rel32(VA_CALL_RACE_FRAME_PRE, 0xE8, hook_race_frame_pre as *const () as usize);
     patch_rel32(VA_CALL_HUD_DRAW, 0xE8, hook_hud_draw as *const () as usize);
 
     // 3. UI / HUD scaling and D3D7 arrows hooks
@@ -1937,6 +1943,7 @@ unsafe fn maybe_log_race_diagnostics() {
     // If this race was NOT started via Quick Race (e.g. Time Trial / Championship), clear QR-specific pointers
     if CURRENT_RACE_PTR.load(Ordering::Relaxed) != r {
         PLAYER1_OBJ.store(0, Ordering::Relaxed);
+        PLAYER1_PHYS.store(0, Ordering::Relaxed);
         PLAYER1_MODEL_DATA.store(0, Ordering::Relaxed);
         if let Some(lock) = ELIM_STATE.get() {
             if let Ok(mut st) = lock.lock() {
@@ -2372,11 +2379,41 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
         }
     };
 
-    // 1. Eliminator mode: cut engine & apply drag to eliminated cars!
-    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
+    // 2. Match exact CarPhysics* via engine's active physics pointer [0x00516178] vs Player1's [Car+0xC8]!
+    let cur_phys = safe_read_u32(VA_CUR_CAR_PHYSICS).unwrap_or(0) as usize;
+    let mut p1_phys = PLAYER1_PHYS.load(Ordering::Relaxed);
+    if p1_phys == 0 {
+        let p1_obj = PLAYER1_OBJ.load(Ordering::Relaxed);
+        if p1_obj >= 0x10000 {
+            let resolved = resolve_player_phys(p1_obj);
+            if resolved != 0 {
+                PLAYER1_PHYS.store(resolved, Ordering::Relaxed);
+                p1_phys = resolved;
+            }
+        }
+    }
+    let is_player = if p1_phys != 0 && cur_phys != 0 {
+        if cur_phys == p1_phys {
+            if PLAYER1_MODEL_DATA.swap(model_data_ptr, Ordering::Relaxed) != model_data_ptr {
+                log_debug(&format!(
+                    "[BSR Mod] Matched Player1 phys=0x{:08X} -> model_data=0x{:08X}",
+                    cur_phys, model_data_ptr
+                ));
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        let p1_md = PLAYER1_MODEL_DATA.load(Ordering::Relaxed);
+        (p1_md == 0) || (model_data_ptr == p1_md)
+    };
+
+    // 1. Eliminator mode: if Player1 was eliminated, cut Player1's engine & apply drag!
+    if is_player && IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
         if let Some(lock) = ELIM_STATE.get() {
             if let Ok(st) = lock.lock() {
-                if st.eliminated_models.contains(&model_data_ptr) {
+                if st.player_out || st.eliminated_models.contains(&model_data_ptr) {
                     *data.add(IDX_ENG_TC_MX) = 0.0;
                     *data.add(IDX_ENG_TC_RT) = 0.0;
                     *data.add(IDX_ENG_RP_MX) = 100.0;
@@ -2387,22 +2424,6 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
             }
         }
     }
-
-    // 2. Lazily resolve Player1's model_data pointer if Quick Race initialized CarPhysics after AddCar
-    let mut p1_md = PLAYER1_MODEL_DATA.load(Ordering::Relaxed);
-    if p1_md == 0 {
-        let p1_obj = PLAYER1_OBJ.load(Ordering::Relaxed);
-        if p1_obj >= 0x10000 {
-            let resolved = resolve_player_model_data(p1_obj);
-            if resolved != 0 {
-                PLAYER1_MODEL_DATA.store(resolved, Ordering::Relaxed);
-                p1_md = resolved;
-                log_debug(&format!("[BSR Mod] Resolved Player1 model_data=0x{:08X}", resolved));
-            }
-        }
-    }
-
-    let is_player = (p1_md == 0) || (model_data_ptr == p1_md);
     if !is_player {
         // 3. Real physical AI Skill boost (distinguishes AI cars from Player1!)
         let tier = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
