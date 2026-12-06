@@ -285,9 +285,6 @@ const VA_CALL_MINIMAP_SPRITES: usize = 0x0041_B8DA;
 const VA_CALL_COUNTDOWN_TEXT: usize = 0x0045_A1CB;
 const VA_COLL_CAR_CAR: usize = 0x0048_4214;
 const VA_CALL_COLL_CAR_CAR: usize = 0x0048_3156;
-const VA_SET_PROJ_MATRIX: usize = 0x0049_34B0;
-const VA_CALL_PROJ_3D_1: usize = 0x0048_E482;
-const VA_CALL_PROJ_3D_2: usize = 0x0048_E841;
 const VA_CALLS_HUD_ANCHOR_5: [usize; 11] = [
     0x0045_90D9, 0x0045_91D8, 0x0045_93C6, 0x0045_9444, 0x0045_94B7,
     0x0045_9534, 0x0045_96E7, 0x0045_9C9A, 0x0045_9D9A, 0x0045_A253, 0x0045_A2DB,
@@ -320,7 +317,6 @@ static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 1=GH
 // Options -> Display settings
 static IN_GAME_UI_SCALE_IDX: AtomicI32 = AtomicI32::new(2);  // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
 static IN_GAME_UI_FILTER: AtomicI32 = AtomicI32::new(0);     // 0=SHARP(POINT), 1=SMOOTH(LINEAR)
-static IN_GAME_WIDESCREEN: AtomicI32 = AtomicI32::new(1);    // 0=4:3(OEM), 1=16:9 FIX, 2=16:9 WIDE, 3=ULTRA FOV
 
 // Menu Item* pointers
 static SR_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
@@ -330,7 +326,6 @@ static SR_ITEM_START_POS: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_RACE_MOD: AtomicUsize = AtomicUsize::new(0);
 static DISP_ITEM_SCALE: AtomicUsize = AtomicUsize::new(0);
 static DISP_ITEM_FILTER: AtomicUsize = AtomicUsize::new(0);
-static DISP_ITEM_WIDE: AtomicUsize = AtomicUsize::new(0);
 
 static LAST_DOTS_FLIPPED_RACE: AtomicUsize = AtomicUsize::new(0);
 static PLAYER1_OBJ: AtomicUsize = AtomicUsize::new(0);
@@ -413,14 +408,6 @@ static OPT_UF_0: &[u8] = b"SHARP\0";
 static OPT_UF_1: &[u8] = b"SMOOTH\0";
 static mut OPTS_UI_FILTER: [*const c_char; 2] = [ptr::null(); 2];
 
-static LBL_WIDESCREEN: &[u8] = b"WIDESCREEN\0";
-static HLP_WIDESCREEN: &[u8] = b"Fix 16:9/21:9 aspect ratio and adjust 3D camera FOV.\0";
-static OPT_WS_0: &[u8] = b"4:3 (OEM)\0";
-static OPT_WS_1: &[u8] = b"16:9 FIX\0";
-static OPT_WS_2: &[u8] = b"16:9 WIDE\0";
-static OPT_WS_3: &[u8] = b"ULTRA FOV\0";
-static mut OPTS_WIDESCREEN: [*const c_char; 4] = [ptr::null(); 4];
-
 fn current_ui_scale() -> f32 {
     let idx = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4) as usize;
     UI_SCALES[idx]
@@ -442,7 +429,6 @@ fn ensure_ini_loaded() {
                         "race_mod" => IN_GAME_RACE_MOD.store(val.clamp(0, 2), Ordering::Relaxed),
                         "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
                         "ui_filter" => IN_GAME_UI_FILTER.store(val.clamp(0, 1), Ordering::Relaxed),
-                        "widescreen" => IN_GAME_WIDESCREEN.store(val.clamp(0, 3), Ordering::Relaxed),
                         _ => {}
                     }
                 }
@@ -458,10 +444,9 @@ fn save_mod_ini() {
     let rm = IN_GAME_RACE_MOD.load(Ordering::Relaxed).clamp(0, 2);
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
     let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed).clamp(0, 1);
-    let ws = IN_GAME_WIDESCREEN.load(Ordering::Relaxed).clamp(0, 3);
     let body = format!(
-        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nui_scale={}\nui_filter={}\nwidescreen={}\n",
-        rev, ai, sp, rm, sc, uf, ws
+        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nui_scale={}\nui_filter={}\n",
+        rev, ai, sp, rm, sc, uf
     );
     let _ = std::fs::write("bsr_mod.ini", body);
 }
@@ -512,7 +497,6 @@ unsafe fn sync_menu_spinner_values() {
     sync_one(&SR_ITEM_RACE_MOD, &IN_GAME_RACE_MOD, 2);
     sync_one(&DISP_ITEM_SCALE, &IN_GAME_UI_SCALE_IDX, 4);
     sync_one(&DISP_ITEM_FILTER, &IN_GAME_UI_FILTER, 1);
-    sync_one(&DISP_ITEM_WIDE, &IN_GAME_WIDESCREEN, 3);
 
     if changed {
         save_mod_ini();
@@ -686,15 +670,9 @@ unsafe fn init_static_option_tables() {
         OPT_UF_0.as_ptr() as *const c_char,
         OPT_UF_1.as_ptr() as *const c_char,
     ];
-    OPTS_WIDESCREEN = [
-        OPT_WS_0.as_ptr() as *const c_char,
-        OPT_WS_1.as_ptr() as *const c_char,
-        OPT_WS_2.as_ptr() as *const c_char,
-        OPT_WS_3.as_ptr() as *const c_char,
-    ];
 }
 
-// OPTIONS -> DISPLAY: inject UI SCALE, UI FILTER (Sharp/Smooth), WIDESCREEN 16:9/FOV
+// OPTIONS -> DISPLAY: inject UI SCALE & UI FILTER (Sharp/Smooth)
 unsafe extern "fastcall" fn hook_disp_spacer(
     menu: usize,
     _edx: usize,
@@ -708,15 +686,12 @@ unsafe extern "fastcall" fn hook_disp_spacer(
     init_static_option_tables();
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
     let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed);
-    let ws = IN_GAME_WIDESCREEN.load(Ordering::Relaxed);
 
     let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
     let it_uf = add_spinner_row(menu, 204, LBL_UI_FILTER, HLP_UI_FILTER, ptr::addr_of!(OPTS_UI_FILTER) as *const *const c_char, 2, uf);
-    let it_ws = add_spinner_row(menu, 205, LBL_WIDESCREEN, HLP_WIDESCREEN, ptr::addr_of!(OPTS_WIDESCREEN) as *const *const c_char, 4, ws);
     DISP_ITEM_SCALE.store(it_sc, Ordering::Relaxed);
     DISP_ITEM_FILTER.store(it_uf, Ordering::Relaxed);
-    DISP_ITEM_WIDE.store(it_ws, Ordering::Relaxed);
-    log_debug("[BSR Mod] Injected OPTIONS -> DISPLAY items: UI SCALE, UI FILTER, WIDESCREEN");
+    log_debug("[BSR Mod] Injected OPTIONS -> DISPLAY items: UI SCALE, UI FILTER");
 
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     add_fn(menu, 0, id, label, flags, item_type, help)
@@ -1008,39 +983,6 @@ unsafe extern "fastcall" fn hook_resolve_car_collision(
     }
     let orig: ResolveCarCollFn = std::mem::transmute(VA_COLL_CAR_CAR);
     orig(this, 0, body, overlaps, count);
-}
-
-// --- Native Widescreen 16:9 / 21:9 Aspect Fix & 3D Camera FOV ---
-type SetProjMatrixFn = unsafe extern "fastcall" fn(usize, usize, f32, f32, f32, f32, f32, f32);
-
-unsafe extern "fastcall" fn hook_set_proj_3d(
-    renderer: usize,
-    _edx: usize,
-    mut view_w: f32,
-    mut view_h: f32,
-    near_z: f32,
-    far_z: f32,
-    off_x: f32,
-    off_y: f32,
-) {
-    let ws = IN_GAME_WIDESCREEN.load(Ordering::Relaxed);
-    if ws > 0 && renderer >= 0x10000 {
-        let rw = *((renderer + 0x0C) as *const i32) as f32;
-        let rh = *((renderer + 0x10) as *const i32) as f32;
-        if rw > 0.0 && rh > 0.0 {
-            let aspect_ratio = (rw / rh) / (4.0 / 3.0);
-            let hor_mul = aspect_ratio.clamp(0.75, 2.50);
-            let fov_mul = match ws {
-                2 => 1.12, // 16:9 WIDE (+12% FOV)
-                3 => 1.25, // ULTRA FOV (+25% FOV)
-                _ => 1.00, // 16:9 FIX (exact Hor+ aspect ratio!)
-            };
-            view_w *= hor_mul * fov_mul;
-            view_h *= fov_mul;
-        }
-    }
-    let orig: SetProjMatrixFn = std::mem::transmute(VA_SET_PROJ_MATRIX);
-    orig(renderer, 0, view_w, view_h, near_z, far_z, off_x, off_y);
 }
 
 // --- Native GPU UI / HUD Scaling Hooks (virtual 2D canvas + hardware D3D scaling) ---
@@ -1676,7 +1618,7 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
     patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
 
-    // 3. UI / HUD scaling, Widescreen 16:9 / FOV, and D3D7 arrows hooks
+    // 3. UI / HUD scaling and D3D7 arrows hooks
     for &site in &VA_CALLS_HUD_ANCHOR_5 {
         patch_rel32(site, 0xE8, hook_hud_anchor_5 as *const () as usize);
     }
@@ -1687,8 +1629,6 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_CALL_MINIMAP_SPRITES, 0xE8, hook_minimap_draw_sprites as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_1, 0xE8, hook_menu_calc_pos as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_2, 0xE8, hook_menu_calc_pos as *const () as usize);
-    patch_rel32(VA_CALL_PROJ_3D_1, 0xE8, hook_set_proj_3d as *const () as usize);
-    patch_rel32(VA_CALL_PROJ_3D_2, 0xE8, hook_set_proj_3d as *const () as usize);
 
     let o44 = patch_ptr(VA_D3D_VTABLE + 0x44, hook_d3d_draw_44 as *const () as usize);
     let o4c = patch_ptr(VA_D3D_VTABLE + 0x4C, hook_d3d_draw_4c as *const () as usize);

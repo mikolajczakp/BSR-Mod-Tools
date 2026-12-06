@@ -759,7 +759,7 @@ class BSRModSuite(tk.Tk):
 
         ttk.Label(
             self.tab_ai,
-            text="Menu w grze: OPTIONS->DISPLAY (UI Scale/Filter, Widescreen 16:9/FOV) | QUICK RACE (Direction, AI Skill + fizyka, Start Pos, Ghost/Eliminator)",
+            text="Menu w grze: OPTIONS->DISPLAY (UI Scale, UI Filter) | QUICK RACE (Direction, AI Skill + fizyka, Start Pos, Ghost/Eliminator)",
             style="Muted.TLabel"
         ).pack(anchor="w", padx=14, pady=(2, 10))
 
