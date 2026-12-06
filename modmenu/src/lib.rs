@@ -147,6 +147,7 @@ extern "system" {
     fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> i32;
     fn SetUnhandledExceptionFilter(filter: Option<TopLevelExceptionFilter>) -> *mut c_void;
     fn GetCurrentProcessId() -> u32;
+    fn GetLastError() -> u32;
 }
 
 #[link(name = "user32")]
@@ -254,8 +255,10 @@ const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const LWA_ALPHA: u32 = 0x02;
 const SW_HIDE: c_int = 0;
 const SW_SHOWNOACTIVATE: c_int = 4;
-const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_TOPMOST: HWnd = (-1isize) as HWnd;
 const WM_PAINT: u32 = 0x000F;
 const PM_REMOVE: u32 = 0x0001;
@@ -680,7 +683,7 @@ fn orig() -> &'static OrigFns {
         }
         log_msg("Loaded bamms_orig.dll! Press Insert to open Numpad Mod Menu.");
         SetUnhandledExceptionFilter(Some(bsr_crash_filter));
-        log_debug("=== BSR Diagnostic & Crash Logger v0.6 initialized ===");
+        log_debug("=== BSR Diagnostic & Crash Logger v0.7 initialized ===");
         start_overlay_thread();
         start_minimap_arrow_thread();
         OrigFns {
@@ -886,11 +889,11 @@ fn start_overlay_thread() {
 
 // --- Smooth 60 FPS Continuous-Angle HD Minimap Arrows Overlay (reads Data\minimap_arrow.tga) ---
 
+const MM_BSS_PUB_CNT: usize = 0x0052_6D3C;
 const MM_BSS_SEQ: usize = 0x0052_6D40;
-const MM_BSS_CNT: usize = 0x0052_6D44;
 const MM_BSS_ITEMS: usize = 0x0052_6D48;
-const MM_OVL_W: i32 = 580;
-const MM_OVL_H: i32 = 340;
+const MM_OVL_W: i32 = 640;
+const MM_OVL_H: i32 = 400;
 const ULW_ALPHA: u32 = 0x02;
 const AC_SRC_OVER: u8 = 0x00;
 const AC_SRC_ALPHA: u8 = 0x01;
@@ -955,6 +958,7 @@ fn load_arrow_tga() -> ArrowSprite {
 struct EnumState {
     pid: u32,
     found: HWnd,
+    best_area: i64,
 }
 
 unsafe extern "system" fn enum_game_win_cb(hwnd: HWnd, lparam: LParam) -> i32 {
@@ -974,26 +978,30 @@ unsafe extern "system" fn enum_game_win_cb(hwnd: HWnd, lparam: LParam) -> i32 {
         return 1;
     }
     let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-    if GetClientRect(hwnd, &mut rc) != 0 && (rc.right - rc.left) >= 400 && (rc.bottom - rc.top) >= 300 {
-        st.found = hwnd;
-        return 0;
+    if GetClientRect(hwnd, &mut rc) != 0 {
+        let w = (rc.right - rc.left) as i64;
+        let h = (rc.bottom - rc.top) as i64;
+        if w >= 320 && h >= 200 && w * h > st.best_area {
+            st.best_area = w * h;
+            st.found = hwnd;
+        }
     }
     1
 }
 
 unsafe fn find_game_hwnd(pid: u32) -> HWnd {
-    let mut st = EnumState { pid, found: ptr::null_mut() };
+    let mut st = EnumState { pid, found: ptr::null_mut(), best_area: 0 };
     EnumWindows(enum_game_win_cb, (&mut st as *mut EnumState) as LParam);
     st.found
 }
 
 fn role_tint_and_size(role: u32) -> ((f32, f32, f32), f32, u8) {
     match role {
-        0x34 => ((0.12, 0.96, 0.30), 17.5, 4), // Player: Bright Green (always on top!)
-        0x52 => ((0.98, 0.16, 0.22), 16.5, 3), // Leader #1: Bright Red
-        0x48 => ((1.00, 0.84, 0.10), 16.0, 2), // Ahead of player: Bright Gold
-        0x3E => ((0.22, 0.62, 1.00), 16.0, 1), // Behind player: Vibrant Blue
-        _    => ((0.95, 0.97, 1.00), 14.0, 0), // Other AI: Crisp White
+        0x34 => ((0.12, 0.96, 0.30), 19.0, 4), // Player: Bright Green (always on top!)
+        0x52 => ((0.98, 0.16, 0.22), 18.0, 3), // Leader #1: Bright Red
+        0x48 => ((1.00, 0.84, 0.10), 17.0, 2), // Ahead of player: Bright Gold
+        0x3E => ((0.22, 0.62, 1.00), 17.0, 1), // Behind player: Vibrant Blue
+        _    => ((0.95, 0.97, 1.00), 14.5, 0), // Other AI: Crisp White
     }
 }
 
@@ -1008,6 +1016,10 @@ fn blit_rotated_arrow(
     tint: (f32, f32, f32),
     dst_size: f32,
 ) {
+    if !cx.is_finite() || !cy.is_finite() {
+        return;
+    }
+    let ang = if angle.is_finite() { angle } else { 0.0 };
     let half = dst_size * 0.62;
     let x0 = ((cx - half).floor() as i32).max(0);
     let x1 = ((cx + half).ceil() as i32).min(dw - 1);
@@ -1016,8 +1028,8 @@ fn blit_rotated_arrow(
     if x0 > x1 || y0 > y1 {
         return;
     }
-    let cos_a = angle.cos();
-    let sin_a = angle.sin();
+    let cos_a = ang.cos();
+    let sin_a = ang.sin();
     let scale = (spr.w as f32) / dst_size;
     let sw_f = spr.w as f32;
     let sh_f = spr.h as f32;
@@ -1126,6 +1138,7 @@ fn start_minimap_arrow_thread() {
             ptr::null_mut(),
         );
         if hwnd.is_null() {
+            log_debug(&format!("[MinimapHD] ERROR: CreateWindowExA failed, err={}", GetLastError()));
             return;
         }
 
@@ -1150,16 +1163,24 @@ fn start_minimap_arrow_thread() {
         let mut bits_ptr: *mut c_void = ptr::null_mut();
         let hbmp = CreateDIBSection(mem_dc, &bmi, 0, &mut bits_ptr, ptr::null_mut(), 0);
         if hbmp.is_null() || bits_ptr.is_null() {
+            log_debug(&format!("[MinimapHD] ERROR: CreateDIBSection failed, err={}", GetLastError()));
             DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
             return;
         }
         let _old_bmp = SelectObject(mem_dc, hbmp);
+        ReleaseDC(ptr::null_mut(), screen_dc);
+        log_debug(&format!("[MinimapHD] Overlay ready: hwnd=0x{:X} hbmp=0x{:X}", hwnd as usize, hbmp as usize));
+
         let my_pid = GetCurrentProcessId();
         let mut game_hwnd: HWnd = ptr::null_mut();
         let mut last_seq: u32 = 0;
-        let mut last_active = Instant::now() - Duration::from_secs(10);
+        let mut last_active: Option<Instant> = None;
         let mut visible = false;
+        let mut logged_active = false;
+        let mut logged_hidden = false;
+        let mut logged_no_seq = false;
+        let mut race_seen_at: Option<Instant> = None;
         let mut cars_buf: [(f32, f32, f32, u32, u8); 36] = [(0.0, 0.0, 0.0, 0, 0); 36];
 
         loop {
@@ -1172,10 +1193,18 @@ fn start_minimap_arrow_thread() {
             let seq = safe_read_u32(MM_BSS_SEQ).unwrap_or(0);
             if seq != last_seq && seq != 0 {
                 last_seq = seq;
-                last_active = Instant::now();
+                last_active = Some(Instant::now());
+            } else if seq == 0 && !logged_no_seq && LAST_RACE_SIG.load(Ordering::Relaxed) != 0 {
+                let t0 = *race_seen_at.get_or_insert_with(Instant::now);
+                if t0.elapsed() > Duration::from_secs(3) {
+                    log_debug("[MinimapHD] WARN: Race active >3s but MM_BSS_SEQ=0 (minimap arrows cave not firing?)");
+                    logged_no_seq = true;
+                }
             }
 
-            let is_racing = last_active.elapsed() < Duration::from_millis(220);
+            let is_racing = last_active
+                .map(|t| t.elapsed() < Duration::from_millis(260))
+                .unwrap_or(false);
             if is_racing {
                 if game_hwnd.is_null() || IsWindowVisible(game_hwnd) == 0 {
                     game_hwnd = find_game_hwnd(my_pid);
@@ -1185,9 +1214,11 @@ fn start_minimap_arrow_thread() {
                 if !fg.is_null() {
                     GetWindowThreadProcessId(fg, &mut fg_pid);
                 }
-                let show_ok = !game_hwnd.is_null() && IsIconic(game_hwnd) == 0 && fg_pid == my_pid;
+                let iconic = !game_hwnd.is_null() && IsIconic(game_hwnd) != 0;
+                let other_app_fg = fg_pid != 0 && fg_pid != my_pid;
+                let show_ok = !iconic && !other_app_fg;
                 if show_ok {
-                    let count = safe_read_u32(MM_BSS_CNT).unwrap_or(0).min(36) as usize;
+                    let count = safe_read_u32(MM_BSS_PUB_CNT).unwrap_or(0).min(36) as usize;
                     let mut n_cars = 0usize;
                     for i in 0..count {
                         let base = MM_BSS_ITEMS + i * 16;
@@ -1214,7 +1245,11 @@ fn start_minimap_arrow_thread() {
                     }
 
                     let mut pt_dst = Point { x: 0, y: 0 };
-                    ClientToScreen(game_hwnd, &mut pt_dst);
+                    let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
+                    if !game_hwnd.is_null() {
+                        ClientToScreen(game_hwnd, &mut pt_dst);
+                        GetClientRect(game_hwnd, &mut rc);
+                    }
                     let pt_src = Point { x: 0, y: 0 };
                     let sz_win = Size { cx: MM_OVL_W, cy: MM_OVL_H };
                     let blend = BlendFunction {
@@ -1223,15 +1258,52 @@ fn start_minimap_arrow_thread() {
                         source_constant_alpha: 255,
                         alpha_format: AC_SRC_ALPHA,
                     };
+                    let ulw_ret = UpdateLayeredWindow(
+                        hwnd,
+                        ptr::null_mut(),
+                        &pt_dst,
+                        &sz_win,
+                        mem_dc,
+                        &pt_src,
+                        0,
+                        &blend,
+                        ULW_ALPHA,
+                    );
                     if !visible {
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
                         visible = true;
                     }
-                    UpdateLayeredWindow(hwnd, screen_dc, &pt_dst, &sz_win, mem_dc, &pt_src, 0, &blend, ULW_ALPHA);
-                    SetWindowPos(hwnd, HWND_TOPMOST, pt_dst.x, pt_dst.y, MM_OVL_W, MM_OVL_H, SWP_NOACTIVATE);
-                } else if visible {
-                    ShowWindow(hwnd, SW_HIDE);
-                    visible = false;
+                    if !logged_active && n_cars > 0 {
+                        let c0 = cars_buf[0];
+                        let err = if ulw_ret == 0 { GetLastError() } else { 0 };
+                        log_debug(&format!(
+                            "[MinimapHD] ACTIVE: seq={} cars={} game_hwnd=0x{:X} pt=({},{}) rc=({}x{}) car0=({:.1},{:.1},ang={:.2},role=0x{:X}) ulw={} err={}",
+                            seq, n_cars, game_hwnd as usize, pt_dst.x, pt_dst.y,
+                            rc.right - rc.left, rc.bottom - rc.top,
+                            c0.0, c0.1, c0.2, c0.3, ulw_ret, err
+                        ));
+                        logged_active = true;
+                    }
+                } else {
+                    if !logged_hidden {
+                        log_debug(&format!(
+                            "[MinimapHD] HIDDEN: game_hwnd=0x{:X} iconic={} fg_pid={} my_pid={}",
+                            game_hwnd as usize, iconic, fg_pid, my_pid
+                        ));
+                        logged_hidden = true;
+                    }
+                    if visible {
+                        ShowWindow(hwnd, SW_HIDE);
+                        visible = false;
+                    }
                 }
             } else if visible {
                 ShowWindow(hwnd, SW_HIDE);

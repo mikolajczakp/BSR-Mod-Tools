@@ -74,6 +74,7 @@ MINIMAP_HOOK_PATCH  = bytes.fromhex("e9 5f 00 00 00 90 90 90 90 90 90")
 OFF_MINIMAP_SKIP2   = 0x1B6BE
 MINIMAP_SKIP2_ORIG  = bytes.fromhex("33 db 85 c0 0f")
 MINIMAP_SKIP2_PATCH = bytes.fromhex("e9 ff 01 00 00")
+MINIMAP_SKIP2_ARROW = bytes.fromhex("e9 c5 01 00 00")  # jmp 0x41B888 (epilogue -> 0x41B8C2)
 OFF_MINIMAP_CAVE    = 0x1B6CD
 MINIMAP_CAVE_PATCH  = bytes.fromhex(
     "50 d9 44 24 1c d8 25 48 d4 4c 00 e8 53 34 08 00 "
@@ -89,12 +90,11 @@ MINIMAP_CAVE_PATCH  = bytes.fromhex(
     "8b 44 24 00 8b 4e 40 89 04 91 42 89 56 34 83 c4 0c "
     "8b 56 34 8b 44 24 4c e9 1b ff ff ff"
 )
-# Smooth 1-degree HD minimap arrows telemetry cave @ 0x41B6CD:
-# Writes exact float (sx, sy, atan2_rad, role) for up to 36 cars into .data BSS @ 0x00526D40
-# so our Rust bamms.dll renders silky-smooth 60fps bilinear-rotated HD arrows from Data\minimap_arrow.tga!
+# Smooth 1-degree HD minimap arrows telemetry cave @ 0x41B6CD + epilogue @ 0x41B888:
+# Writes exact float (sx, sy, atan2_rad, role) for up to 36 cars into .data BSS @ 0x00526D48
+# and atomically publishes (published_count @ 0x526D3C, frame_seq @ 0x526D40) on Loop 1 exit!
 MINIMAP_ARROW_CAVE  = bytes.fromhex(
-    "0f b6 c0 85 db 75 0a c7 05 44 6d 52 00 00 00 00 00 "
-    "8b 15 44 6d 52 00 83 fa 24 73 5e c1 e2 04 "
+    "0f b6 c0 8b 15 44 6d 52 00 83 fa 24 73 5e c1 e2 04 "
     "89 82 54 6d 52 00 8b 44 24 18 89 82 48 6d 52 00 "
     "8b 44 24 1c 89 82 4c 6d 52 00 "
     "8b 0f 85 c9 74 2b 8b 49 1c 85 c9 74 24 "
@@ -102,11 +102,13 @@ MINIMAP_ARROW_CAVE  = bytes.fromhex(
     "80 7e 18 00 75 08 d9 e0 d9 c9 d9 e0 d9 c9 "
     "d9 f3 d9 9a 50 6d 52 00 eb 0a "
     "c7 82 50 6d 52 00 00 00 00 00 "
-    "ff 05 44 6d 52 00 8d 43 01 3b 44 24 4c 75 06 "
-    "ff 05 40 6d 52 00 8b 56 34 8b 44 24 4c e9 50 ff ff ff"
+    "ff 05 44 6d 52 00 8b 56 34 8b 44 24 4c e9 6d ff ff ff"
 )
-OFF_ARROW_CONSTS    = 0x1B8A0
-ARROW_CONSTS_BYTES  = b"\x90" * 8
+OFF_ARROW_EPILOGUE  = 0x1B888
+ARROW_EPILOGUE_BYTES = bytes.fromhex(
+    "a1 44 6d 52 00 a3 3c 6d 52 00 c7 05 44 6d 52 00 00 00 00 00 "
+    "ff 05 40 6d 52 00 e9 1b 00 00 00"
+)
 
 # bamms.dll offsets
 OFF_BAMMS_SQRT_ERR  = 0x91D80   # Original: DB 2D 80 DE 10 10 (fld NaN -> Fortran M6201 crash)
@@ -211,14 +213,14 @@ def apply_exe_patches(
             raise ValueError(f"Nieoczekiwane bajty przy AI line guard @ 0x{off:X}")
         buf[off:off + len(patch_b)] = patch_b
 
-    # Patch Minimap::Init & Minimap::Draw (2-digit numbers OR 8-direction rotating arrows OR OEM)
+    # Patch Minimap::Init & Minimap::Draw (2-digit numbers OR smooth HD arrows OR OEM)
     if minimap_mode == "oem":
         orig_exe = (game_root / "!Backup_oem" / "Big Scale Racing.exe").read_bytes()
         for off, orig_b, _patch_b in MINIMAP_INIT_SITES:
             buf[off:off + len(orig_b)] = orig_b
         buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_ORIG)] = MINIMAP_HOOK_ORIG
         buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ORIG)] = MINIMAP_SKIP2_ORIG
-        buf[OFF_MINIMAP_CAVE:OFF_ARROW_CONSTS + 8] = orig_exe[OFF_MINIMAP_CAVE:OFF_ARROW_CONSTS + 8]
+        buf[OFF_MINIMAP_CAVE:0x1B8C2] = orig_exe[OFF_MINIMAP_CAVE:0x1B8C2]
     else:
         for off, orig_b, patch_b in MINIMAP_INIT_SITES:
             cur = bytes(buf[off:off + len(orig_b)])
@@ -228,14 +230,17 @@ def apply_exe_patches(
 
         if bytes(buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_ORIG)]) not in (MINIMAP_HOOK_ORIG, MINIMAP_HOOK_PATCH):
             raise ValueError("Nieoczekiwane bajty przy Minimap::Draw hook")
-        if bytes(buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ORIG)]) not in (MINIMAP_SKIP2_ORIG, MINIMAP_SKIP2_PATCH):
+        if bytes(buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ORIG)]) not in (
+            MINIMAP_SKIP2_ORIG, MINIMAP_SKIP2_PATCH, MINIMAP_SKIP2_ARROW
+        ):
             raise ValueError("Nieoczekiwane bajty przy Minimap::Draw Loop 2")
         buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_PATCH)] = MINIMAP_HOOK_PATCH
-        buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_PATCH)] = MINIMAP_SKIP2_PATCH
         if minimap_mode == "arrows":
+            buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ARROW)] = MINIMAP_SKIP2_ARROW
             buf[OFF_MINIMAP_CAVE:OFF_MINIMAP_CAVE + len(MINIMAP_ARROW_CAVE)] = MINIMAP_ARROW_CAVE
-            buf[OFF_ARROW_CONSTS:OFF_ARROW_CONSTS + 8] = ARROW_CONSTS_BYTES
+            buf[OFF_ARROW_EPILOGUE:OFF_ARROW_EPILOGUE + len(ARROW_EPILOGUE_BYTES)] = ARROW_EPILOGUE_BYTES
         else:
+            buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_PATCH)] = MINIMAP_SKIP2_PATCH
             buf[OFF_MINIMAP_CAVE:OFF_MINIMAP_CAVE + len(MINIMAP_CAVE_PATCH)] = MINIMAP_CAVE_PATCH
 
     exe_path.write_bytes(buf)

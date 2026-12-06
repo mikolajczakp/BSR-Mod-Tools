@@ -6,9 +6,9 @@ AI driver records (13 classes x 24 drivers).
 Verified float offsets inside each 260-byte AIParams record:
   +0x4C: throttle_aggression     (OEM ~0.85..0.91)
   +0x50: braking_distance        (OEM ~4.38..5.19; lower = later braking!)
-  +0x5C: min_follow_dist         (OEM ~1.97..2.09m; overtaking/blocking trigger)
+  +0x5C: stuck_timer_seconds     (OEM ~1.97..2.09s; DO NOT LOWER! Lowering triggers reverse-unstuck on start!)
   +0x64: traffic_stop_gap        (OEM ~1.08..1.12m; if dist <= gap -> FULL STOP at 0x422854!)
-  +0x68: traffic_caution_factor  (OEM 0.50; divides speed scale at 0x4228AE, lower = keeps speed!)
+  +0x68: traffic_caution_factor  (OEM 0.50; multiplied by rel_vel at 0x4228B0, lower = keeps speed!)
   +0x74: throttle_limit_normal   (OEM ~0.79..1.00; clamped at 0x41E32F)
   +0x78: corner_scale_ahead      (OEM ~0.50..0.90; rubber-band slowdown when ahead)
   +0x7C: corner_scale_far_ahead  (OEM ~0.45..0.85; stronger rubber-band slowdown)
@@ -60,15 +60,15 @@ PRESETS: dict[str, tuple[str, AIDifficultyConfig]] = {
     ),
     "hard": (
         "Trudny (Wyzwanie)",
-        AIDifficultyConfig(throttle_floor=0.95, corner_scale=1.08, brake_dist_mul=0.88, disable_rubberband=True, traffic_aggression=0.65),
+        AIDifficultyConfig(throttle_floor=0.95, corner_scale=1.08, brake_dist_mul=0.88, disable_rubberband=True, traffic_aggression=0.55),
     ),
     "expert": (
         "Ekspert (PRO AI)",
-        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.16, brake_dist_mul=0.78, disable_rubberband=True, traffic_aggression=0.85),
+        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.14, brake_dist_mul=0.80, disable_rubberband=True, traffic_aggression=0.80),
     ),
     "nightmare": (
         "Koszmar (F1 Alien)",
-        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.26, brake_dist_mul=0.68, disable_rubberband=True, traffic_aggression=1.00),
+        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.22, brake_dist_mul=0.70, disable_rubberband=True, traffic_aggression=0.95),
     ),
 }
 
@@ -114,7 +114,6 @@ def apply_ai_difficulty(game_root: Path, cfg: AIDifficultyConfig) -> int:
             b = i * RECORD_STRIDE
             agg = struct.unpack_from("<f", raw, b + 0x4C)[0]
             brk = struct.unpack_from("<f", raw, b + 0x50)[0]
-            fdist = struct.unpack_from("<f", raw, b + 0x5C)[0]
             sgap = struct.unpack_from("<f", raw, b + 0x64)[0]
             caut = struct.unpack_from("<f", raw, b + 0x68)[0]
             thr = struct.unpack_from("<f", raw, b + 0x74)[0]
@@ -155,17 +154,15 @@ def apply_ai_difficulty(game_root: Path, cfg: AIDifficultyConfig) -> int:
                 new_t_ah1 = max(0.40, min(1.0, t_ah1 * scale_t))
                 new_t_ah2 = max(0.35, min(1.0, t_ah2 * scale_t))
 
-            # Traffic aggression: eliminate polite city-traffic braking in 31-car packs!
-            # +0x64 (hard stop gap: 1.10m -> 0.08m), +0x68 (caution divisor: 0.50 -> 0.08, NEVER 0!),
-            # +0x5C (follow distance: 2.09m -> 0.55m).
+            # Traffic aggression: reduce polite city-traffic braking in 31-car packs!
+            # NOTE: NEVER touch +0x5C (stuck_timer_seconds, OEM ~2.09s) — lowering it makes AI
+            # trigger reverse-unstuck mode during the race start countdown!
             ta = max(0.0, min(1.0, cfg.traffic_aggression))
-            new_sgap = max(0.06, sgap * (1.0 - 0.92 * ta))
-            new_caut = max(0.08, caut * (1.0 - 0.84 * ta))
-            new_fdist = max(0.50, fdist * (1.0 - 0.72 * ta))
+            new_sgap = max(0.18, sgap * (1.0 - 0.82 * ta))
+            new_caut = max(0.10, caut * (1.0 - 0.78 * ta))
 
             struct.pack_into("<f", raw, b + 0x4C, new_agg)
             struct.pack_into("<f", raw, b + 0x50, new_brk)
-            struct.pack_into("<f", raw, b + 0x5C, new_fdist)
             struct.pack_into("<f", raw, b + 0x64, new_sgap)
             struct.pack_into("<f", raw, b + 0x68, new_caut)
             struct.pack_into("<f", raw, b + 0x74, new_thr)
