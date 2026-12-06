@@ -143,23 +143,19 @@ def is_track_reversed(game_root: Path, track: str) -> bool:
 
 
 def expand_gridpos_to_32(meta_path: Path) -> int:
-    """Expand a *_meta.fso from 24 gridpos up to 32 gridpos (gridpos25..32) natively."""
+    """Expand a *_meta.fso from 24 gridpos up to 32 gridpos (gridpos25..32) using exact footer section sizes."""
     data = bytearray(meta_path.read_bytes())
-    nodes, meshes = _parse_meta_fso(bytes(data))
+    nodes, _meshes = _parse_meta_fso(bytes(data))
     existing = [n for _, n in nodes if "gridpos" in n.lower()]
     if len(existing) >= 32:
         return len(existing)
 
-    # Find template node & mesh from the last existing gridpos (e.g. gridpos24)
     tmpl_idx = None
     prefix = "m_meta_gridpos"
     for i, (_off, name) in enumerate(nodes):
         if "gridpos" in name.lower():
             tmpl_idx = i
-            if name.lower().startswith("meta_gridpos"):
-                prefix = "meta_gridpos"
-            else:
-                prefix = "m_meta_gridpos"
+            prefix = "meta_gridpos" if name.lower().startswith("meta_gridpos") else "m_meta_gridpos"
     if tmpl_idx is None:
         raise ValueError("No gridpos found in .fso")
 
@@ -167,46 +163,41 @@ def expand_gridpos_to_32(meta_path: Path) -> int:
     add_count = 32 - len(existing)
     n_new = n_old + add_count
 
-    # Locate exact section boundaries
-    node_start = nodes[0][0]
-    node_end = node_start + n_old * 0x48  # byte right after last node (inside mesh0 prefix: mesh0 starts at node_end - 2!)
-    # Careful: in FSO, the 2-byte boundary between node table and mesh 0 is at `node_end - 2`?
-    # Let's verify: last node ends at `node_end - 2` + 2 bytes of mesh0 start,
-    # Wait: node stride is 0x48; last node starts at `node_start + (n_old-1)*0x48`.
-    # Bytes +0x00..+0x45 of last node are the node, and bytes +0x46..+0x47 are the start of mesh 0!
-    # Actually: between node i and node i+1, byte -1 of node i+1 is 0x01 (type tag).
-    # So each node record is actually [0x01][name...][...][0x06 00 00 00 00 00 00 00] = 0x48 bytes starting at `node_start - 1`!
-    node_rec_start = node_start - 1
-    node_rec_end = node_rec_start + n_old * 0x48  # exact end of node table!
+    # Exact section boundaries from the file's own 16-byte footer [node_sz, mesh_sz, mat_sz, foot_sz]
+    node_sz, mesh_sz, mat_sz, foot_sz = struct.unpack_from("<4I", data, len(data) - 16)
+    foot_start = len(data) - 16 - foot_sz
+    mat_start  = foot_start - mat_sz
+    mesh_start = mat_start - mesh_sz
 
-    # Mesh section: mesh 0 starts at `node_rec_end - 1`? Earlier `moff = off - 2` where `off = node_start + n_old*0x48 = node_rec_end + 1`, so `moff = node_rec_end - 1`!
-    # Wait: let's compute exact mesh_end from our deterministic walk!
-    moff = node_start + n_old * 0x48 - 2
+    # Node table: 0x48 bytes per node, ending exactly at mesh_start!
+    # Note: node[i] spans [mesh_start - (n_old - i)*0x48 .. mesh_start - (n_old - i - 1)*0x48]
+    # Wait: node 0's name starts at `nodes[0][0]` = 0x56, and 0x56 + 63*0x48 = 0x120E,
+    # whereas mesh_start = 0x1205 (9 bytes earlier = node[0] starts at 0x4D: 06 00 00 00 00 00 00 00 01 <name> ...)!
+    node_rec_start = mesh_start - n_old * 0x48
+    tmpl_node_off = node_rec_start + tmpl_idx * 0x48
+    tmpl_node = bytes(data[tmpl_node_off:tmpl_node_off + 0x48])
+
+    # Walk exact mesh boundaries starting at mesh_start (each mesh starts with EE EE EE EE CD CD CD CD 01 00 CD CD)
+    moff = mesh_start
     mesh_offsets = []
     for _ in range(n_old):
-        nv = struct.unpack_from("<I", data, moff + 0x61)[0]
-        next_m = moff + 0x95 + nv * 12 + 15
+        # nv is at moff + 0x68 (since previous moff was 7 bytes later at 0x120C, 0x120C+0x61 = 0x126D = 0x1205+0x68!)
+        nv = struct.unpack_from("<I", data, moff + 0x68)[0]
+        next_m = moff + 0x9C + nv * 12 + 8  # exact stride: 0x9C + nv*12 + 8 == 0x95 + nv*12 + 15!
         mesh_offsets.append((moff, next_m))
         moff = next_m
-    mesh_end = moff  # exact start of material entries (n_old * 24 bytes)!
-    mat_end = mesh_end + n_old * 24
-
-    # Extract templates
-    tmpl_node_off = node_rec_start + tmpl_idx * 0x48
-    tmpl_node = bytearray(data[tmpl_node_off:tmpl_node_off + 0x48])
-    # Fix last node's trailing bytes if template was not last, or use node 0's trailer (06 00 00 00 00 00 00 00)
-    # Note: the last node (index n_old-1) has 0x00 CD CD... in its last 6 bytes because mesh 0 follows it;
-    # non-last nodes have `06 00 00 00 00 00 00 00` at +0x40..+0x47.
-    # Let's copy `node[0]`'s bytes +0x40..+0x47 into the old last node, and put old last node's +0x40..+0x47 onto our new last node!
-    old_last_off = node_rec_start + (n_old - 1) * 0x48
-    old_last_tail = bytes(data[old_last_off + 0x40:old_last_off + 0x48])
-    normal_tail = bytes(data[node_rec_start + 0x40:node_rec_start + 0x48])
+    if moff != mat_start:
+        raise ValueError(f"Mesh walk mismatch: 0x{moff:X} != mat_start 0x{mat_start:X}")
 
     m_s, m_e = mesh_offsets[tmpl_idx]
-    tmpl_mesh = bytes(data[m_s:m_e])  # 234 bytes for 6-vertex gridpos!
-    tmpl_mat = bytes(data[mesh_end + tmpl_idx * 24:mesh_end + (tmpl_idx + 1) * 24])
+    tmpl_mesh = bytes(data[m_s:m_e])
+    tmpl_mat = bytes(data[mat_start + tmpl_idx * 24:mat_start + (tmpl_idx + 1) * 24])
 
-    # Build new nodes, meshes, and material entries
+    # Name inside each 0x48 node record (starting at node_rec_start + i*0x48) is at offset +9 (0x56 - 0x4D = 9)
+    name_rel = nodes[tmpl_idx][0] - tmpl_node_off
+    # Mesh IDs (two uint32s == tmpl_idx) inside node record:
+    id_rel = name_rel + 0x37  # verified: 0x5AE + 0x37 = 0x5E5 -> 0x13 (19)
+
     new_nodes = bytearray()
     new_meshes = bytearray()
     new_mats = bytearray()
@@ -216,32 +207,18 @@ def expand_gridpos_to_32(meta_path: Path) -> int:
         new_id = n_old + k
         gnum = start_num + k
         nd = bytearray(tmpl_node)
-        # Clear name area (+1..+25) and write new name
-        for j in range(1, 25):
+        for j in range(name_rel, name_rel + 24):
             nd[j] = 0
         nm_bytes = f"{prefix}{gnum:02d}".encode("ascii")
-        nd[1:1 + len(nm_bytes)] = nm_bytes
-        # Write new mesh_id at +0x38 and +0x3C (relative to node_rec_start, which is +0x37/+0x3B from name)
-        struct.pack_into("<I", nd, 0x38, new_id)
-        struct.pack_into("<I", nd, 0x3C, new_id)
-        nd[0x40:0x48] = old_last_tail if (k == add_count - 1) else normal_tail
+        nd[name_rel:name_rel + len(nm_bytes)] = nm_bytes
+        struct.pack_into("<I", nd, id_rel, new_id)
+        struct.pack_into("<I", nd, id_rel + 4, new_id)
         new_nodes.extend(nd)
         new_meshes.extend(tmpl_mesh)
         new_mats.extend(tmpl_mat)
 
-    # Patch old last node's tail to normal_tail
-    data[old_last_off + 0x40:old_last_off + 0x48] = normal_tail
-
-    # Update header num_nodes at 0x49
+    # Update header num_nodes at 0x49 AND 16-byte footer section sizes (leaving footer floats untouched!)
     struct.pack_into("<I", data, 0x49, n_new)
-
-    # Update footer counts and section sizes before splicing!
-    # Footer starts at mat_end; footer layout:
-    # +0x05: uint32 n_nodes, +0x09: uint32 n_meshes
-    # Last 16 bytes of file: node_sec_size, mesh_sec_size, mat_sec_size, footer_size
-    struct.pack_into("<I", data, mat_end + 5, n_new)
-    struct.pack_into("<I", data, mat_end + 9, n_new)
-    node_sz, mesh_sz, mat_sz, foot_sz = struct.unpack_from("<4I", data, len(data) - 16)
     struct.pack_into(
         "<4I", data, len(data) - 16,
         node_sz + len(new_nodes),
@@ -250,11 +227,11 @@ def expand_gridpos_to_32(meta_path: Path) -> int:
         foot_sz,
     )
 
-    # Splice in reverse offset order (mat_end, mesh_end, node_rec_end) so earlier offsets stay valid!
+    # Splice cleanly at exact section ends (reverse order so offsets stay valid)
     out = bytearray(data)
-    out[mat_end:mat_end] = new_mats
-    out[mesh_end:mesh_end] = new_meshes
-    out[node_rec_end:node_rec_end] = new_nodes
+    out[foot_start:foot_start] = new_mats
+    out[mat_start:mat_start] = new_meshes
+    out[mesh_start:mesh_start] = new_nodes
 
     meta_path.write_bytes(out)
     return 32
