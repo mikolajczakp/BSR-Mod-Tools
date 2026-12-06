@@ -354,6 +354,8 @@ const VA_QR_ADD_AI_2: usize = 0x0043_9FB4;
 const VA_QR_ADD_PLAYER: usize = 0x0043_9FD3;
 const VA_HUD_ANCHOR_5: usize = 0x0045_7870;
 const VA_HUD_ANCHOR_4: usize = 0x0045_7940;
+const VA_FONT_DRAW_TEXT: usize = 0x0047_A0C0;
+const VA_CALL_COUNTDOWN_TEXT: usize = 0x0045_A1CB;
 const VA_CALLS_HUD_ANCHOR_5: [usize; 11] = [
     0x0045_90D9, 0x0045_91D8, 0x0045_93C6, 0x0045_9444, 0x0045_94B7,
     0x0045_9534, 0x0045_96E7, 0x0045_9C9A, 0x0045_9D9A, 0x0045_A253, 0x0045_A2DB,
@@ -880,6 +882,32 @@ unsafe extern "fastcall" fn hook_hud_anchor_4(
     let orig: HudAnchor4Fn = std::mem::transmute(VA_HUD_ANCHOR_4);
     let s = current_ui_scale();
     with_scaled_hud_viewport(this, s, || orig(this, 0, rect, sprite, out_x, out_y));
+    if s > 1.01 && !out_y.is_null() && *out_y >= 0 && *out_y < 6 {
+        *out_y += 6;
+    }
+}
+
+type FontDrawTextFn = unsafe extern "fastcall" fn(usize, usize, usize, i32, i32, *const c_char);
+
+unsafe extern "fastcall" fn hook_draw_countdown_text(
+    font: usize,
+    _edx: usize,
+    renderer: usize,
+    x: i32,
+    y: i32,
+    text: *const c_char,
+) {
+    let orig: FontDrawTextFn = std::mem::transmute(VA_FONT_DRAW_TEXT);
+    let s = current_ui_scale();
+    if s > 1.01 {
+        // 0x45A177..0x45A1C9 computes (x, y) from unscaled viewport; convert back to virtual 2D canvas!
+        let corr = (24.0 * (1.0 - 1.0 / s)).round() as i32;
+        let vx = ((x as f32) / s).round() as i32 - corr;
+        let vy = ((y as f32) / s).round() as i32 - corr;
+        orig(font, 0, renderer, vx, vy, text);
+    } else {
+        orig(font, 0, renderer, x, y, text);
+    }
 }
 
 type MenuCalcPosFn = unsafe extern "fastcall" fn(usize, usize, *mut i32, *mut i32);
@@ -1164,6 +1192,7 @@ unsafe fn install_early_hooks() {
     for &site in &VA_CALLS_HUD_ANCHOR_4 {
         patch_rel32(site, 0xE8, hook_hud_anchor_4 as *const () as usize);
     }
+    patch_rel32(VA_CALL_COUNTDOWN_TEXT, 0xE8, hook_draw_countdown_text as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_1, 0xE8, hook_menu_calc_pos as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_2, 0xE8, hook_menu_calc_pos as *const () as usize);
 
@@ -2116,9 +2145,9 @@ fn start_minimap_arrow_thread() {
 
                     for &(sx, sy, ang, role, _prio) in &cars_buf[..n_cars] {
                         let (tint, sz, _) = role_tint_and_size(role);
-                        // 4Space D3D renders into client_h with Y=0 at bottom; multiply by ui_scale!
+                        // 4Space D3D renders into client_h with Y=0 at bottom (+3.0 virtual px centers on road)
                         let win_x = sx * ui_s;
-                        let win_y = client_h as f32 - sy * ui_s;
+                        let win_y = client_h as f32 - (sy + 3.0) * ui_s;
                         let win_ang = -ang;
                         let scaled_sz = sz * ui_s.powf(0.70);
                         blit_rotated_arrow(pixels, MM_OVL_W, MM_OVL_H, &sprite, win_x, win_y, win_ang, tint, scaled_sz);
