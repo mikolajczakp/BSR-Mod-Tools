@@ -666,10 +666,12 @@ class BSRModSuite(tk.Tk):
 
         self.fsp_preview_lbl = tk.Label(
             fsp_mid, text="Podgląd .fsp", bg="#14161e", fg=FG_MUTED,
-            width=190, height=160, relief="solid", bd=1
+            width=190, height=160, relief="solid", bd=1, cursor="hand2"
         )
         self.fsp_preview_lbl.pack(side="right", padx=4, pady=4)
+        self.fsp_preview_lbl.bind("<Button-1>", lambda _e: self._open_full_fsp_preview())
         self._fsp_photo = None
+        self._fsp_full_ppm: bytes | None = None
         self._fsp_files: list[Path] = []
         self._fsp_idx: int = 0
 
@@ -746,6 +748,7 @@ class BSRModSuite(tk.Tk):
             fmt_name = {2: "16-bit RGB565", 4: "16-bit ARGB1555", 5: "16-bit ARGB4444", 7: "24-bit BGR", 11: "32-bit BGRA"}.get(fmt, f"fmt={fmt}")
             self.fsp_info_var.set(f"Wymiary: {w} × {h} px  |  Format: {fmt_name}")
             ppm = rgba_to_ppm(w, h, rgba)
+            self._fsp_full_ppm = ppm
             img = tk.PhotoImage(data=ppm)
             step = max(1, max(w, h) // 155)
             if step > 1:
@@ -754,8 +757,26 @@ class BSRModSuite(tk.Tk):
             self.fsp_preview_lbl.configure(image=img, text="")
         except Exception as e:
             self._fsp_photo = None
+            self._fsp_full_ppm = None
             self.fsp_preview_lbl.configure(image="", text=f"Nieobsługiwany\nformat\n({p.name})")
             self.fsp_info_var.set(f"Uwaga: {e}")
+
+    def _open_full_fsp_preview(self):
+        if not self._fsp_files or not self._fsp_full_ppm:
+            return
+        p = self._fsp_files[self._fsp_idx]
+        win = tk.Toplevel(self)
+        win.title(f"Podgląd 1:1 — {p.name}")
+        win.configure(bg=BG_DARK)
+        full_img = tk.PhotoImage(data=self._fsp_full_ppm)
+        lbl = tk.Label(win, image=full_img, bg="#111319", bd=0)
+        lbl.image = full_img  # keep reference alive
+        lbl.pack(padx=12, pady=12)
+        tk.Label(
+            win, text=f"{p.name} ({full_img.width()} × {full_img.height()} px)  —  kliknij Esc, aby zamknąć",
+            bg=BG_DARK, fg=FG_MUTED, font=("Segoe UI", 9)
+        ).pack(pady=(0, 10))
+        win.bind("<Escape>", lambda _e: win.destroy())
 
     def _export_current_fsp(self):
         if not self._fsp_files:
