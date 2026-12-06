@@ -1,4 +1,4 @@
-"""BSR Mod Suite v2.0 — Python GUI for Big Scale Racing modding."""
+"""BSR Mod Suite v3.0 — Python GUI for Big Scale Racing modding."""
 
 import ctypes
 from pathlib import Path
@@ -9,6 +9,7 @@ from bsr_ai import (
     AIDifficultyConfig,
     PRESETS as AI_PRESETS,
     apply_ai_difficulty,
+    generate_all_ai_presets,
     read_ai_summary,
     restore_ai_oem,
 )
@@ -28,6 +29,7 @@ from bsr_patches import (
     upgrade_minimap_font,
 )
 from bsr_reverse import (
+    build_permanent_reverse_tracks,
     get_track_meta_info,
     prepare_normal_track_32,
     restore_track_meta,
@@ -57,7 +59,7 @@ class BSRModSuite(tk.Tk):
     def __init__(self, game_root: Path):
         super().__init__()
         self.game_root = game_root
-        self.title("BSR Mod Suite v2.6 — Big Scale Racing")
+        self.title("BSR Mod Suite v3.0 — Big Scale Racing")
         self.geometry("740x680")
         self.resizable(False, False)
         self.configure(bg=BG_DARK)
@@ -330,11 +332,18 @@ class BSRModSuite(tk.Tk):
             font=("Segoe UI", 9, "bold"), pady=8, command=lambda: self._set_all_mode("oem")
         ).pack(side="right", fill="x", expand=True, padx=(4, 0))
 
+        extra_rev = ttk.Frame(self.tab_rev, style="Card.TFrame")
+        extra_rev.pack(fill="x", padx=14, pady=(0, 12))
         tk.Button(
-            self.tab_rev, text="Otwórz Wizualny Edytor 2D Pól Startowych (Auto-Siatka F1)",
-            bg="#8e44ad", fg="white", relief="flat", font=("Segoe UI", 10, "bold"), pady=8,
+            extra_rev, text="Zbuduj paczkę do menu gry (16 plików Normal + Reverse)",
+            bg="#1f7a8c", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
+            command=self._build_permanent_tracks_ui
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            extra_rev, text="Edytor 2D Pól Startowych (Auto-Siatka F1)",
+            bg="#8e44ad", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
             command=lambda: TrackEditorWindow(self, self.game_root, "real80")
-        ).pack(fill="x", padx=14, pady=(0, 12))
+        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
 
     def _refresh_reverse_ui(self):
         for key, _label in self._rev_track_keys:
@@ -367,6 +376,16 @@ class BSRModSuite(tk.Tk):
                 restore_track_meta(self.game_root, key)
                 self.status_var.set(f"Przywrócono oryginalny plik OEM {key}_meta.fso (24 pola).")
             self._refresh_reverse_ui()
+        except Exception as e:
+            messagebox.showerror("Błąd", str(e))
+
+    def _build_permanent_tracks_ui(self):
+        try:
+            res = build_permanent_reverse_tracks(self.game_root)
+            self._refresh_reverse_ui()
+            self.status_var.set(
+                f"Gotowe! Zbudowano {len(res)} par torów (16 plików Normal+Reverse 32 pola) dla menu DIRECTION w grze!"
+            )
         except Exception as e:
             messagebox.showerror("Błąd", str(e))
 
@@ -569,7 +588,7 @@ class BSRModSuite(tk.Tk):
         mm_row = ttk.Frame(grp_mm, style="Card.TFrame")
         mm_row.pack(fill="x", padx=10, pady=(8, 4))
         ttk.Radiobutton(
-            mm_row, text="Strzałki HD (płynny obrót 1° + plik .tga!)",
+            mm_row, text="Strzałki HD (natywny D3D7 — Fullscreen i Okno!)",
             variable=self.minimap_mode_var, value="arrows"
         ).pack(side="left", padx=(0, 14))
         ttk.Radiobutton(
@@ -629,7 +648,7 @@ class BSRModSuite(tk.Tk):
             self.mins_lbl.configure(text=f"{st.endurance_minutes} min")
             self.sqrt_var.set(st.bamms_sqrt_guard)
             self.minimap_mode_var.set(st.minimap_mode)
-            mm_lbl = {"arrows": "Strzałki 8-kier.", "numbers": "Cyfry 1..31 z tłem", "oem": "Oryginał"}.get(st.minimap_mode, st.minimap_mode)
+            mm_lbl = {"arrows": "Strzałki HD (D3D7)", "numbers": "Cyfry 1..31 z tłem", "oem": "Oryginał"}.get(st.minimap_mode, st.minimap_mode)
             self.patch_status_var.set(
                 f"EXE: Limit AI = {st.default_max_opp} | HUD: {'32 auta' if st.hud_32_cars else '12'} | "
                 f"Kolizje/AI-line: {'OK' if st.collision_guard else 'Brak'} | Minimapa: {mm_lbl} | 20 MINS = {st.endurance_minutes}m\n"
@@ -724,15 +743,25 @@ class BSRModSuite(tk.Tk):
         ttk.Label(st_grp, textvariable=self.ai_status_var, foreground="#e0e696").pack(anchor="w", padx=10, pady=10)
 
         btns = ttk.Frame(self.tab_ai, style="Card.TFrame")
-        btns.pack(fill="x", padx=14, pady=(12, 12))
+        btns.pack(fill="x", padx=14, pady=(8, 6))
         tk.Button(
             btns, text="Zastosuj własne ustawienia AI (8 torów)", bg=GREEN, fg="white", relief="flat",
-            font=("Segoe UI", 10, "bold"), pady=8, command=self._apply_ai_custom
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+            font=("Segoe UI", 9, "bold"), pady=7, command=self._apply_ai_custom
+        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
         tk.Button(
-            btns, text="Przywróć oryginalne AI (!Backup_oem)", bg=RED, fg="white", relief="flat",
-            font=("Segoe UI", 10, "bold"), pady=8, command=self._restore_ai_ui
-        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+            btns, text="Wygeneruj 5 presetów do menu gry (40 plików)", bg="#1f7a8c", fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), pady=7, command=self._generate_ai_presets_ui
+        ).pack(side="left", fill="x", expand=True, padx=4)
+        tk.Button(
+            btns, text="Przywróć OEM (!Backup_oem)", bg=RED, fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), pady=7, command=self._restore_ai_ui
+        ).pack(side="right", fill="x", expand=True, padx=(4, 0))
+
+        ttk.Label(
+            self.tab_ai,
+            text="Menu w grze: OPTIONS->DISPLAY (UI Scale/Filter, Widescreen 16:9/FOV) | QUICK RACE (Direction, AI Skill + fizyka, Start Pos, Ghost/Eliminator)",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=14, pady=(2, 10))
 
     def _refresh_ai_status(self):
         info = read_ai_summary(self.game_root)
@@ -767,6 +796,14 @@ class BSRModSuite(tk.Tk):
         n = apply_ai_difficulty(self.game_root, cfg)
         self._refresh_ai_status()
         self.status_var.set(f"Zapisano własne parametry trudności AI w {n} plikach!")
+
+    def _generate_ai_presets_ui(self):
+        try:
+            n = generate_all_ai_presets(self.game_root)
+            self._refresh_ai_status()
+            self.status_var.set(f"Wygenerowano {n} plików w Data\\AI_Presets\\* dla menu AI SKILL w grze!")
+        except Exception as e:
+            messagebox.showerror("Błąd", str(e))
 
     def _restore_ai_ui(self):
         n = restore_ai_oem(self.game_root)

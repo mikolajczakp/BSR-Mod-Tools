@@ -1,4 +1,4 @@
-//! BSR Live Mod Menu v0.4 (32-bit Rust proxy for bamms.dll)
+//! BSR Mod Suite Runtime v1.0 (32-bit Rust proxy for bamms.dll)
 //!
 //! Classic trainer-style Numpad navigation (never interferes with Arrow steering!):
 //!   Insert       - Open / Close Mod Menu HUD
@@ -8,7 +8,7 @@
 //!
 //! Supports separate Front & Rear tire grip + Steering boost for real RWD drifting!
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -86,45 +86,6 @@ struct ExceptionPointers {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct Size {
-    cx: i32,
-    cy: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct BlendFunction {
-    blend_op: u8,
-    blend_flags: u8,
-    source_constant_alpha: u8,
-    alpha_format: u8,
-}
-
-#[repr(C)]
-struct BitmapInfoHeader {
-    bi_size: u32,
-    bi_width: i32,
-    bi_height: i32,
-    bi_planes: u16,
-    bi_bit_count: u16,
-    bi_compression: u32,
-    bi_size_image: u32,
-    bi_x_pels_per_meter: i32,
-    bi_y_pels_per_meter: i32,
-    bi_clr_used: u32,
-    bi_clr_important: u32,
-}
-
-#[repr(C)]
-struct BitmapInfo {
-    bmi_header: BitmapInfoHeader,
-    bmi_colors: [u32; 1],
-}
-
-type EnumWindowsProc = unsafe extern "system" fn(HWnd, LParam) -> i32;
-
-#[repr(C)]
 struct WndClassA {
     style: u32,
     lpfn_wnd_proc: WndProc,
@@ -149,9 +110,7 @@ extern "system" {
     fn AddVectoredExceptionHandler(first: u32, handler: Option<TopLevelExceptionFilter>) -> *mut c_void;
     fn VirtualProtect(addr: *mut c_void, size: usize, new_prot: u32, old_prot: *mut u32) -> i32;
     fn GetFileAttributesA(lp_file_name: *const c_char) -> u32;
-    fn GetCurrentProcessId() -> u32;
     fn GetTickCount() -> u32;
-    fn GetLastError() -> u32;
 }
 
 #[link(name = "user32")]
@@ -192,27 +151,6 @@ extern "system" {
     fn EndPaint(hwnd: HWnd, lp_paint: *const PaintStruct) -> i32;
     fn FillRect(hdc: HDc, lprc: *const Rect, hbr: HBrush) -> c_int;
     fn DrawTextA(hdc: HDc, lpch_text: *const c_char, cch_text: c_int, lprc: *mut Rect, format: u32) -> c_int;
-    fn UpdateLayeredWindow(
-        hwnd: HWnd,
-        hdc_dst: HDc,
-        ppt_dst: *const Point,
-        psize: *const Size,
-        hdc_src: HDc,
-        ppt_src: *const Point,
-        cr_key: u32,
-        pblend: *const BlendFunction,
-        dw_flags: u32,
-    ) -> i32;
-    fn GetDC(hwnd: HWnd) -> HDc;
-    fn ReleaseDC(hwnd: HWnd, hdc: HDc) -> c_int;
-    fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: LParam) -> i32;
-    fn GetWindowThreadProcessId(hwnd: HWnd, lpdw_process_id: *mut u32) -> u32;
-    fn GetForegroundWindow() -> HWnd;
-    fn IsWindowVisible(hwnd: HWnd) -> i32;
-    fn IsIconic(hwnd: HWnd) -> i32;
-    fn GetClientRect(hwnd: HWnd, lp_rect: *mut Rect) -> i32;
-    fn ClientToScreen(hwnd: HWnd, lp_point: *mut Point) -> i32;
-    fn GetClassNameA(hwnd: HWnd, lp_class_name: *mut c_char, n_max_count: c_int) -> c_int;
 }
 
 #[link(name = "gdi32")]
@@ -238,16 +176,6 @@ extern "system" {
     fn DeleteObject(ho: HGdiObj) -> i32;
     fn SetBkMode(hdc: HDc, mode: c_int) -> c_int;
     fn SetTextColor(hdc: HDc, color: u32) -> u32;
-    fn CreateCompatibleDC(hdc: HDc) -> HDc;
-    fn DeleteDC(hdc: HDc) -> i32;
-    fn CreateDIBSection(
-        hdc: HDc,
-        pbmi: *const BitmapInfo,
-        usage: u32,
-        ppv_bits: *mut *mut c_void,
-        h_section: *mut c_void,
-        offset: u32,
-    ) -> HGdiObj;
 }
 
 const WS_POPUP: u32 = 0x8000_0000;
@@ -259,10 +187,8 @@ const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 const LWA_ALPHA: u32 = 0x02;
 const SW_HIDE: c_int = 0;
 const SW_SHOWNOACTIVATE: c_int = 4;
-const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOACTIVATE: u32 = 0x0010;
-const SWP_SHOWWINDOW: u32 = 0x0040;
 const HWND_TOPMOST: HWnd = (-1isize) as HWnd;
 const WM_PAINT: u32 = 0x000F;
 const PM_REMOVE: u32 = 0x0001;
@@ -329,11 +255,10 @@ struct OrigFns {
 
 static ORIG: OnceLock<OrigFns> = OnceLock::new();
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
-static ARROW_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static LAST_RACE_SIG: AtomicUsize = AtomicUsize::new(0);
 
-// --- Native In-Game Menu Options (Reverse Track, AI Difficulty, UI Scale) + Hooks ---
+// --- Native In-Game Options (Display + Quick Race) & Gameplay Mods ---
 const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 const PAGE_READWRITE: u32 = 0x04;
 const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
@@ -344,9 +269,9 @@ const VA_MENU_GET_ITEM: usize = 0x0041_9710;
 const VA_MENU_CALC_POS: usize = 0x0041_78C0;
 const VA_CALL_MENU_POS_1: usize = 0x0041_92D9;
 const VA_CALL_MENU_POS_2: usize = 0x0041_9879;
+const VA_DISP_SPACER_CALL: usize = 0x0043_1693; // OPTIONS -> DISPLAY menu!
 const VA_SR_AFTER_TRACK: usize = 0x0043_1D01;
 const VA_SR_AFTER_OPP: usize = 0x0043_1E02;
-const VA_SR_SPACER_CALL: usize = 0x0043_1E2C;
 const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
 const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
 const VA_QR_ADD_AI_1: usize = 0x0043_9F5F;
@@ -358,6 +283,11 @@ const VA_FONT_DRAW_TEXT: usize = 0x0047_A0C0;
 const VA_FONT_DRAW_SPRITES: usize = 0x0047_AB80;
 const VA_CALL_MINIMAP_SPRITES: usize = 0x0041_B8DA;
 const VA_CALL_COUNTDOWN_TEXT: usize = 0x0045_A1CB;
+const VA_COLL_CAR_CAR: usize = 0x0048_4214;
+const VA_CALL_COLL_CAR_CAR: usize = 0x0048_3156;
+const VA_SET_PROJ_MATRIX: usize = 0x0049_34B0;
+const VA_CALL_PROJ_3D_1: usize = 0x0048_E482;
+const VA_CALL_PROJ_3D_2: usize = 0x0048_E841;
 const VA_CALLS_HUD_ANCHOR_5: [usize; 11] = [
     0x0045_90D9, 0x0045_91D8, 0x0045_93C6, 0x0045_9444, 0x0045_94B7,
     0x0045_9534, 0x0045_96E7, 0x0045_9C9A, 0x0045_9D9A, 0x0045_A253, 0x0045_A2DB,
@@ -368,6 +298,8 @@ const VA_CALLS_HUD_ANCHOR_4: [usize; 13] = [
     0x0045_8F5F, 0x0045_9797, 0x0045_9925,
 ];
 const VA_D3D_VTABLE: usize = 0x004C_EEF0;
+const MM_BSS_PUB_CNT: usize = 0x0052_6D3C;
+const MM_BSS_ITEMS: usize = 0x0052_6D48;
 
 const UI_SCALES: [f32; 5] = [1.00, 1.25, 1.50, 1.75, 2.00];
 const AI_TIER_DIRS: [&str; 5] = ["easy", "normal", "hard", "expert", "nightmare"];
@@ -379,18 +311,61 @@ static ORIG_D3D_44: AtomicUsize = AtomicUsize::new(0);
 static ORIG_D3D_4C: AtomicUsize = AtomicUsize::new(0);
 static ORIG_D3D_50: AtomicUsize = AtomicUsize::new(0);
 
+// Quick Race / Time Trial settings
 static IN_GAME_REVERSE: AtomicI32 = AtomicI32::new(0);       // 0=NORMAL, 1=REVERSE
 static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2=HARD, 3=EXPERT, 4=NIGHTMARE
 static IN_GAME_START_POS: AtomicI32 = AtomicI32::new(0);     // 0=BACK(OEM), 1=MIDDLE, 2=FRONT(POLE), 3=RANDOM
-static IN_GAME_UI_SCALE_IDX: AtomicI32 = AtomicI32::new(2);  // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
+static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 1=GHOST(NO COLL), 2=ELIMINATOR
 
+// Options -> Display settings
+static IN_GAME_UI_SCALE_IDX: AtomicI32 = AtomicI32::new(2);  // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
+static IN_GAME_UI_FILTER: AtomicI32 = AtomicI32::new(0);     // 0=SHARP(POINT), 1=SMOOTH(LINEAR)
+static IN_GAME_WIDESCREEN: AtomicI32 = AtomicI32::new(1);    // 0=4:3(OEM), 1=16:9 FIX, 2=16:9 WIDE, 3=ULTRA FOV
+
+// Menu Item* pointers
 static SR_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
 static TT_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_AI: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_START_POS: AtomicUsize = AtomicUsize::new(0);
-static SR_ITEM_SCALE: AtomicUsize = AtomicUsize::new(0);
+static SR_ITEM_RACE_MOD: AtomicUsize = AtomicUsize::new(0);
+static DISP_ITEM_SCALE: AtomicUsize = AtomicUsize::new(0);
+static DISP_ITEM_FILTER: AtomicUsize = AtomicUsize::new(0);
+static DISP_ITEM_WIDE: AtomicUsize = AtomicUsize::new(0);
+
 static LAST_DOTS_FLIPPED_RACE: AtomicUsize = AtomicUsize::new(0);
+static PLAYER1_OBJ: AtomicUsize = AtomicUsize::new(0);
+static PLAYER1_MODEL_DATA: AtomicUsize = AtomicUsize::new(0);
+static CURRENT_RACE_PTR: AtomicUsize = AtomicUsize::new(0);
 static SPAWN_QUEUE: OnceLock<Mutex<Vec<(usize, usize, usize)>>> = OnceLock::new();
+
+// Eliminator state (Last Man Standing every 15s)
+struct EliminatorState {
+    race: usize,
+    next_elim_at: Option<Instant>,
+    eliminated_models: HashSet<usize>,
+    eliminated_players: HashSet<usize>,
+    player_out: bool,
+    player_won: bool,
+    total_cars: usize,
+    last_banner: String,
+    banner_until: Option<Instant>,
+}
+impl Default for EliminatorState {
+    fn default() -> Self {
+        Self {
+            race: 0,
+            next_elim_at: None,
+            eliminated_models: HashSet::new(),
+            eliminated_players: HashSet::new(),
+            player_out: false,
+            player_won: false,
+            total_cars: 0,
+            last_banner: String::new(),
+            banner_until: None,
+        }
+    }
+}
+static ELIM_STATE: OnceLock<Mutex<EliminatorState>> = OnceLock::new();
 
 // Static null-terminated C strings for native in-game menu spinners
 static LBL_DIRECTION: &[u8] = b"DIRECTION\0";
@@ -400,7 +375,7 @@ static OPT_DIR_1: &[u8] = b"REVERSE\0";
 static mut OPTS_DIRECTION: [*const c_char; 2] = [ptr::null(); 2];
 
 static LBL_AI_SKILL: &[u8] = b"AI SKILL\0";
-static HLP_AI_SKILL: &[u8] = b"Select AI opponent difficulty level.\0";
+static HLP_AI_SKILL: &[u8] = b"AI pace & real physics boost (Easy..Nightmare).\0";
 static OPT_AI_0: &[u8] = b"EASY\0";
 static OPT_AI_1: &[u8] = b"NORMAL (OEM)\0";
 static OPT_AI_2: &[u8] = b"HARD\0";
@@ -416,6 +391,13 @@ static OPT_SP_2: &[u8] = b"FRONT (POLE)\0";
 static OPT_SP_3: &[u8] = b"RANDOM\0";
 static mut OPTS_START_POS: [*const c_char; 4] = [ptr::null(); 4];
 
+static LBL_RACE_MOD: &[u8] = b"RACE MOD\0";
+static HLP_RACE_MOD: &[u8] = b"Standard, Ghost (no car collisions), or Eliminator.\0";
+static OPT_RM_0: &[u8] = b"STANDARD\0";
+static OPT_RM_1: &[u8] = b"GHOST (NO COLL)\0";
+static OPT_RM_2: &[u8] = b"ELIMINATOR\0";
+static mut OPTS_RACE_MOD: [*const c_char; 3] = [ptr::null(); 3];
+
 static LBL_UI_SCALE: &[u8] = b"UI SCALE\0";
 static HLP_UI_SCALE: &[u8] = b"Scale HUD and menus for HD displays.\0";
 static OPT_SC_0: &[u8] = b"100%\0";
@@ -424,6 +406,20 @@ static OPT_SC_2: &[u8] = b"150%\0";
 static OPT_SC_3: &[u8] = b"175%\0";
 static OPT_SC_4: &[u8] = b"200%\0";
 static mut OPTS_UI_SCALE: [*const c_char; 5] = [ptr::null(); 5];
+
+static LBL_UI_FILTER: &[u8] = b"UI FILTER\0";
+static HLP_UI_FILTER: &[u8] = b"Sharp (pixel-crisp) or Smooth (linear) 2D scaling.\0";
+static OPT_UF_0: &[u8] = b"SHARP\0";
+static OPT_UF_1: &[u8] = b"SMOOTH\0";
+static mut OPTS_UI_FILTER: [*const c_char; 2] = [ptr::null(); 2];
+
+static LBL_WIDESCREEN: &[u8] = b"WIDESCREEN\0";
+static HLP_WIDESCREEN: &[u8] = b"Fix 16:9/21:9 aspect ratio and adjust 3D camera FOV.\0";
+static OPT_WS_0: &[u8] = b"4:3 (OEM)\0";
+static OPT_WS_1: &[u8] = b"16:9 FIX\0";
+static OPT_WS_2: &[u8] = b"16:9 WIDE\0";
+static OPT_WS_3: &[u8] = b"ULTRA FOV\0";
+static mut OPTS_WIDESCREEN: [*const c_char; 4] = [ptr::null(); 4];
 
 fn current_ui_scale() -> f32 {
     let idx = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4) as usize;
@@ -443,7 +439,10 @@ fn ensure_ini_loaded() {
                         "reverse" => IN_GAME_REVERSE.store(val.clamp(0, 1), Ordering::Relaxed),
                         "ai_difficulty" => IN_GAME_AI_TIER.store(val.clamp(0, 4), Ordering::Relaxed),
                         "start_pos" => IN_GAME_START_POS.store(val.clamp(0, 3), Ordering::Relaxed),
+                        "race_mod" => IN_GAME_RACE_MOD.store(val.clamp(0, 2), Ordering::Relaxed),
                         "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
+                        "ui_filter" => IN_GAME_UI_FILTER.store(val.clamp(0, 1), Ordering::Relaxed),
+                        "widescreen" => IN_GAME_WIDESCREEN.store(val.clamp(0, 3), Ordering::Relaxed),
                         _ => {}
                     }
                 }
@@ -456,8 +455,14 @@ fn save_mod_ini() {
     let rev = IN_GAME_REVERSE.load(Ordering::Relaxed).clamp(0, 1);
     let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4);
     let sp = IN_GAME_START_POS.load(Ordering::Relaxed).clamp(0, 3);
+    let rm = IN_GAME_RACE_MOD.load(Ordering::Relaxed).clamp(0, 2);
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
-    let body = format!("reverse={}\nai_difficulty={}\nstart_pos={}\nui_scale={}\n", rev, ai, sp, sc);
+    let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed).clamp(0, 1);
+    let ws = IN_GAME_WIDESCREEN.load(Ordering::Relaxed).clamp(0, 3);
+    let body = format!(
+        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nui_scale={}\nui_filter={}\nwidescreen={}\n",
+        rev, ai, sp, rm, sc, uf, ws
+    );
     let _ = std::fs::write("bsr_mod.ini", body);
 }
 
@@ -491,35 +496,23 @@ unsafe fn sync_menu_spinner_values() {
         changed = true;
     }
 
-    let sr_ai = SR_ITEM_AI.load(Ordering::Relaxed);
-    if sr_ai != 0 && IsBadReadPtr((sr_ai + 0x28) as *const c_void, 4) == 0 {
-        let v = *((sr_ai + 0x28) as *const i32);
-        let cur = IN_GAME_AI_TIER.load(Ordering::Relaxed);
-        if v != cur && (0..=4).contains(&v) {
-            IN_GAME_AI_TIER.store(v, Ordering::Relaxed);
-            changed = true;
+    let mut sync_one = |item_atom: &AtomicUsize, val_atom: &AtomicI32, max_v: i32| {
+        let ptr = item_atom.load(Ordering::Relaxed);
+        if ptr != 0 && IsBadReadPtr((ptr + 0x28) as *const c_void, 4) == 0 {
+            let v = *((ptr + 0x28) as *const i32);
+            let cur = val_atom.load(Ordering::Relaxed);
+            if v != cur && (0..=max_v).contains(&v) {
+                val_atom.store(v, Ordering::Relaxed);
+                changed = true;
+            }
         }
-    }
-
-    let sr_sp = SR_ITEM_START_POS.load(Ordering::Relaxed);
-    if sr_sp != 0 && IsBadReadPtr((sr_sp + 0x28) as *const c_void, 4) == 0 {
-        let v = *((sr_sp + 0x28) as *const i32);
-        let cur = IN_GAME_START_POS.load(Ordering::Relaxed);
-        if v != cur && (0..=3).contains(&v) {
-            IN_GAME_START_POS.store(v, Ordering::Relaxed);
-            changed = true;
-        }
-    }
-
-    let sr_sc = SR_ITEM_SCALE.load(Ordering::Relaxed);
-    if sr_sc != 0 && IsBadReadPtr((sr_sc + 0x28) as *const c_void, 4) == 0 {
-        let v = *((sr_sc + 0x28) as *const i32);
-        let cur = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
-        if v != cur && (0..=4).contains(&v) {
-            IN_GAME_UI_SCALE_IDX.store(v, Ordering::Relaxed);
-            changed = true;
-        }
-    }
+    };
+    sync_one(&SR_ITEM_AI, &IN_GAME_AI_TIER, 4);
+    sync_one(&SR_ITEM_START_POS, &IN_GAME_START_POS, 3);
+    sync_one(&SR_ITEM_RACE_MOD, &IN_GAME_RACE_MOD, 2);
+    sync_one(&DISP_ITEM_SCALE, &IN_GAME_UI_SCALE_IDX, 4);
+    sync_one(&DISP_ITEM_FILTER, &IN_GAME_UI_FILTER, 1);
+    sync_one(&DISP_ITEM_WIDE, &IN_GAME_WIDESCREEN, 3);
 
     if changed {
         save_mod_ini();
@@ -677,6 +670,11 @@ unsafe fn init_static_option_tables() {
         OPT_SP_2.as_ptr() as *const c_char,
         OPT_SP_3.as_ptr() as *const c_char,
     ];
+    OPTS_RACE_MOD = [
+        OPT_RM_0.as_ptr() as *const c_char,
+        OPT_RM_1.as_ptr() as *const c_char,
+        OPT_RM_2.as_ptr() as *const c_char,
+    ];
     OPTS_UI_SCALE = [
         OPT_SC_0.as_ptr() as *const c_char,
         OPT_SC_1.as_ptr() as *const c_char,
@@ -684,6 +682,44 @@ unsafe fn init_static_option_tables() {
         OPT_SC_3.as_ptr() as *const c_char,
         OPT_SC_4.as_ptr() as *const c_char,
     ];
+    OPTS_UI_FILTER = [
+        OPT_UF_0.as_ptr() as *const c_char,
+        OPT_UF_1.as_ptr() as *const c_char,
+    ];
+    OPTS_WIDESCREEN = [
+        OPT_WS_0.as_ptr() as *const c_char,
+        OPT_WS_1.as_ptr() as *const c_char,
+        OPT_WS_2.as_ptr() as *const c_char,
+        OPT_WS_3.as_ptr() as *const c_char,
+    ];
+}
+
+// OPTIONS -> DISPLAY: inject UI SCALE, UI FILTER (Sharp/Smooth), WIDESCREEN 16:9/FOV
+unsafe extern "fastcall" fn hook_disp_spacer(
+    menu: usize,
+    _edx: usize,
+    id: u32,
+    label: *const c_char,
+    flags: u32,
+    item_type: u32,
+    help: *const c_char,
+) -> u8 {
+    ensure_ini_loaded();
+    init_static_option_tables();
+    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
+    let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed);
+    let ws = IN_GAME_WIDESCREEN.load(Ordering::Relaxed);
+
+    let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
+    let it_uf = add_spinner_row(menu, 204, LBL_UI_FILTER, HLP_UI_FILTER, ptr::addr_of!(OPTS_UI_FILTER) as *const *const c_char, 2, uf);
+    let it_ws = add_spinner_row(menu, 205, LBL_WIDESCREEN, HLP_WIDESCREEN, ptr::addr_of!(OPTS_WIDESCREEN) as *const *const c_char, 4, ws);
+    DISP_ITEM_SCALE.store(it_sc, Ordering::Relaxed);
+    DISP_ITEM_FILTER.store(it_uf, Ordering::Relaxed);
+    DISP_ITEM_WIDE.store(it_ws, Ordering::Relaxed);
+    log_debug("[BSR Mod] Injected OPTIONS -> DISPLAY items: UI SCALE, UI FILTER, WIDESCREEN");
+
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    add_fn(menu, 0, id, label, flags, item_type, help)
 }
 
 // Single Race: insert DIRECTION right below TRACK (before RACE LENGTH)
@@ -706,7 +742,7 @@ unsafe extern "fastcall" fn hook_sr_after_track(
     add_fn(menu, 0, id, label, flags, item_type, help)
 }
 
-// Single Race: insert AI SKILL + START POS right below OPPONENTS (before WEATHER)
+// Single Race: insert AI SKILL + START POS + RACE MOD right below OPPONENTS (before WEATHER)
 unsafe extern "fastcall" fn hook_sr_after_opp(
     menu: usize,
     _edx: usize,
@@ -720,34 +756,14 @@ unsafe extern "fastcall" fn hook_sr_after_opp(
     init_static_option_tables();
     let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed);
     let sp = IN_GAME_START_POS.load(Ordering::Relaxed);
+    let rm = IN_GAME_RACE_MOD.load(Ordering::Relaxed);
     let it_ai = add_spinner_row(menu, 201, LBL_AI_SKILL, HLP_AI_SKILL, ptr::addr_of!(OPTS_AI_SKILL) as *const *const c_char, 5, ai);
     let it_sp = add_spinner_row(menu, 203, LBL_START_POS, HLP_START_POS, ptr::addr_of!(OPTS_START_POS) as *const *const c_char, 4, sp);
+    let it_rm = add_spinner_row(menu, 206, LBL_RACE_MOD, HLP_RACE_MOD, ptr::addr_of!(OPTS_RACE_MOD) as *const *const c_char, 3, rm);
     SR_ITEM_AI.store(it_ai, Ordering::Relaxed);
     SR_ITEM_START_POS.store(it_sp, Ordering::Relaxed);
-
-    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
-    add_fn(menu, 0, id, label, flags, item_type, help)
-}
-
-// Single Race: insert UI SCALE right below WEATHER (before spacer + BACK)
-unsafe extern "fastcall" fn hook_sr_spacer(
-    menu: usize,
-    _edx: usize,
-    id: u32,
-    label: *const c_char,
-    flags: u32,
-    item_type: u32,
-    help: *const c_char,
-) -> u8 {
-    ensure_ini_loaded();
-    init_static_option_tables();
-    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
-    let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
-    SR_ITEM_SCALE.store(it_sc, Ordering::Relaxed);
-    log_debug(&format!(
-        "[BSR Mod] Injected categorized Single Race menu: DIRECTION, AI SKILL, START POS, UI SCALE (0x{:X})",
-        it_sc
-    ));
+    SR_ITEM_RACE_MOD.store(it_rm, Ordering::Relaxed);
+    log_debug("[BSR Mod] Injected QUICK RACE items: DIRECTION, AI SKILL, START POS, RACE MOD");
 
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     add_fn(menu, 0, id, label, flags, item_type, help)
@@ -794,6 +810,136 @@ unsafe extern "fastcall" fn hook_qr_queue_ai(
     1
 }
 
+unsafe fn resolve_player_model_data(player_obj: usize) -> usize {
+    if player_obj < 0x10000 {
+        return 0;
+    }
+    // Check both [player + 0x00] (Car*) and [player + 0x34] (Car*) -> [Car + 0xC8] (CarPhysics*) -> [Phys + 0x390] (model_data)
+    for car_off in [0x00usize, 0x34usize] {
+        if let Some(car) = safe_read_u32(player_obj + car_off) {
+            if car >= 0x10000 {
+                if let Some(phys) = safe_read_u32(car as usize + 0xC8) {
+                    if phys >= 0x10000 {
+                        if let Some(md) = safe_read_u32(phys as usize + 0x390) {
+                            if md >= 0x10000 {
+                                return md as usize;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+unsafe fn reset_eliminator(race: usize, total_cars: usize) {
+    let lock = ELIM_STATE.get_or_init(|| Mutex::new(EliminatorState::default()));
+    if let Ok(mut st) = lock.lock() {
+        *st = EliminatorState {
+            race,
+            // 5s countdown + 18s initial pack spread before first elimination, then every 15s!
+            next_elim_at: Some(Instant::now() + Duration::from_secs(23)),
+            eliminated_models: HashSet::new(),
+            eliminated_players: HashSet::new(),
+            player_out: false,
+            player_won: false,
+            total_cars,
+            last_banner: String::new(),
+            banner_until: None,
+        };
+    }
+}
+
+unsafe fn tick_eliminator() {
+    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) != 2 {
+        return;
+    }
+    let race = CURRENT_RACE_PTR.load(Ordering::Relaxed);
+    if race < 0x10000 {
+        return;
+    }
+    let Some(cp_mgr_u32) = safe_read_u32(race + 0x6FC) else { return };
+    if cp_mgr_u32 < 0x10000 {
+        return;
+    }
+    let cp_mgr = cp_mgr_u32 as usize;
+    let Some(players_arr_u32) = safe_read_u32(cp_mgr + 0x14) else { return };
+    let Some(num_cars_u32) = safe_read_u32(race + 0x930) else { return };
+    let num_cars = (num_cars_u32 as usize).min(32);
+    if players_arr_u32 < 0x10000 || num_cars < 2 {
+        return;
+    }
+    let p1_obj = PLAYER1_OBJ.load(Ordering::Relaxed);
+    let p1_md = PLAYER1_MODEL_DATA.load(Ordering::Relaxed);
+
+    let lock = ELIM_STATE.get_or_init(|| Mutex::new(EliminatorState::default()));
+    let Ok(mut st) = lock.lock() else { return };
+    if st.race != race || st.player_won || st.player_out {
+        return;
+    }
+    let Some(next_t) = st.next_elim_at else { return };
+    if Instant::now() < next_t {
+        return;
+    }
+
+    // Find active car with WORST (highest) race position [player + 0xA4]
+    let mut active_count = 0usize;
+    let mut worst_pos = 0u32;
+    let mut worst_player = 0usize;
+    let mut worst_md = 0usize;
+    for i in 0..num_cars {
+        let Some(pl_u32) = safe_read_u32(players_arr_u32 as usize + i * 4) else { continue };
+        let pl = pl_u32 as usize;
+        if pl < 0x10000 || st.eliminated_players.contains(&pl) {
+            continue;
+        }
+        active_count += 1;
+        let pos = safe_read_u32(pl + 0xA4).unwrap_or(0);
+        if pos >= worst_pos {
+            worst_pos = pos;
+            worst_player = pl;
+            worst_md = resolve_player_model_data(pl);
+        }
+    }
+
+    if active_count <= 1 {
+        st.player_won = !st.player_out;
+        st.last_banner = "ELIMINATOR WINNER!".to_string();
+        st.banner_until = Some(Instant::now() + Duration::from_secs(10));
+        Beep(1046, 120);
+        return;
+    }
+
+    if worst_player != 0 {
+        st.eliminated_players.insert(worst_player);
+        if worst_md != 0 {
+            st.eliminated_models.insert(worst_md);
+        }
+        let is_p1 = (p1_obj != 0 && worst_player == p1_obj) || (p1_md != 0 && worst_md == p1_md);
+        let remaining = active_count.saturating_sub(1);
+        if is_p1 {
+            st.player_out = true;
+            st.last_banner = format!("ELIMINATED! FINISHED P{}", active_count);
+            st.banner_until = Some(Instant::now() + Duration::from_secs(12));
+            Beep(260, 260);
+            log_debug(&format!("[Eliminator] Player1 eliminated at P{}!", active_count));
+        } else if remaining == 1 {
+            st.player_won = true;
+            st.last_banner = "ELIMINATOR WINNER!".to_string();
+            st.banner_until = Some(Instant::now() + Duration::from_secs(12));
+            Beep(1046, 180);
+            log_debug("[Eliminator] Player1 WON Last Man Standing!");
+        } else {
+            st.last_banner = format!("P{} ELIMINATED! {} LEFT", active_count, remaining);
+            st.banner_until = Some(Instant::now() + Duration::from_secs(3));
+            st.next_elim_at = Some(Instant::now() + Duration::from_secs(15));
+            Beep(520, 60);
+            log_debug(&format!("[Eliminator] Eliminated P{} (md=0x{:X}), {} remaining", active_count, worst_md, remaining));
+        }
+    }
+}
+
 unsafe extern "fastcall" fn hook_qr_flush_player(
     race: usize,
     _edx: usize,
@@ -820,11 +966,13 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
     entries.insert(target, (race, player, mode));
 
     let label = ["BACK", "MIDDLE", "FRONT", "RANDOM"][sp_mode as usize];
+    let rmod_lbl = ["STANDARD", "GHOST", "ELIMINATOR"][IN_GAME_RACE_MOD.load(Ordering::Relaxed).clamp(0, 2) as usize];
     log_debug(&format!(
-        "[BSR Mod] QuickRace Grid: total={} cars, Player1 placed at P{} ({})",
+        "[BSR Mod] QuickRace Grid: total={} cars, Player1 placed at P{} ({}), Mode={}",
         total,
         target + 1,
-        label
+        label,
+        rmod_lbl
     ));
 
     let add_car: RaceAddCarFn = std::mem::transmute(VA_RACE_ADD_CAR);
@@ -833,9 +981,66 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
         last_ret = add_car(r, 0, p, m);
     }
 
+    CURRENT_RACE_PTR.store(race, Ordering::Relaxed);
+    PLAYER1_OBJ.store(player, Ordering::Relaxed);
+    let p1_md = resolve_player_model_data(player);
+    PLAYER1_MODEL_DATA.store(p1_md, Ordering::Relaxed);
+    log_debug(&format!("[BSR Mod] Player1=0x{:08X} -> model_data=0x{:08X}", player, p1_md));
+
+    reset_eliminator(race, total);
     let want_rev = IN_GAME_REVERSE.load(Ordering::Relaxed) != 0;
     sync_race_minimap_dots(race, want_rev);
     last_ret
+}
+
+// --- Ghost Mode (disable car-to-car collision response while keeping track walls!) ---
+type ResolveCarCollFn = unsafe extern "fastcall" fn(usize, usize, usize, usize, i32);
+
+unsafe extern "fastcall" fn hook_resolve_car_collision(
+    this: usize,
+    _edx: usize,
+    body: usize,
+    overlaps: usize,
+    count: i32,
+) {
+    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 1 {
+        return; // GHOST MODE: pass straight through other cars!
+    }
+    let orig: ResolveCarCollFn = std::mem::transmute(VA_COLL_CAR_CAR);
+    orig(this, 0, body, overlaps, count);
+}
+
+// --- Native Widescreen 16:9 / 21:9 Aspect Fix & 3D Camera FOV ---
+type SetProjMatrixFn = unsafe extern "fastcall" fn(usize, usize, f32, f32, f32, f32, f32, f32);
+
+unsafe extern "fastcall" fn hook_set_proj_3d(
+    renderer: usize,
+    _edx: usize,
+    mut view_w: f32,
+    mut view_h: f32,
+    near_z: f32,
+    far_z: f32,
+    off_x: f32,
+    off_y: f32,
+) {
+    let ws = IN_GAME_WIDESCREEN.load(Ordering::Relaxed);
+    if ws > 0 && renderer >= 0x10000 {
+        let rw = *((renderer + 0x0C) as *const i32) as f32;
+        let rh = *((renderer + 0x10) as *const i32) as f32;
+        if rw > 0.0 && rh > 0.0 {
+            let aspect_ratio = (rw / rh) / (4.0 / 3.0);
+            let hor_mul = aspect_ratio.clamp(0.75, 2.50);
+            let fov_mul = match ws {
+                2 => 1.12, // 16:9 WIDE (+12% FOV)
+                3 => 1.25, // ULTRA FOV (+25% FOV)
+                _ => 1.00, // 16:9 FIX (exact Hor+ aspect ratio!)
+            };
+            view_w *= hor_mul * fov_mul;
+            view_h *= fov_mul;
+        }
+    }
+    let orig: SetProjMatrixFn = std::mem::transmute(VA_SET_PROJ_MATRIX);
+    orig(renderer, 0, view_w, view_h, near_z, far_z, off_x, off_y);
 }
 
 // --- Native GPU UI / HUD Scaling Hooks (virtual 2D canvas + hardware D3D scaling) ---
@@ -979,6 +1184,37 @@ fn scale_span(pos: i32, len: i32, s: f32) -> (i32, i32) {
     }
 }
 
+unsafe fn with_ui_2d_filter<F: FnOnce()>(renderer: usize, f: F) {
+    // When UI FILTER == SHARP (0) and UI SCALE > 100%, switch D3D7 MAG/MIN filter to POINT (1) for crisp pixels!
+    if IN_GAME_UI_FILTER.load(Ordering::Relaxed) != 0 || current_ui_scale() <= 1.01 || renderer < 0x10000 {
+        f();
+        return;
+    }
+    let Some(dev_u32) = safe_read_u32(renderer + 0xF0) else { f(); return };
+    if dev_u32 < 0x10000 {
+        f();
+        return;
+    }
+    let dev = dev_u32 as usize;
+    let Some(vt_u32) = safe_read_u32(dev) else { f(); return };
+    if vt_u32 < 0x10000 {
+        f();
+        return;
+    }
+    let vt = vt_u32 as usize;
+    let get_tss: D3dGetTssFn = std::mem::transmute(*((vt + 0x90) as *const usize));
+    let set_tss: D3dSetTssFn = std::mem::transmute(*((vt + 0x94) as *const usize));
+    let mut old_mag: u32 = 2;
+    let mut old_min: u32 = 2;
+    get_tss(dev, 0, 16, &mut old_mag); // D3DTSS_MAGFILTER
+    get_tss(dev, 0, 17, &mut old_min); // D3DTSS_MINFILTER
+    set_tss(dev, 0, 16, 1); // D3DTFG_POINT
+    set_tss(dev, 0, 17, 1); // D3DTFN_POINT
+    f();
+    set_tss(dev, 0, 16, old_mag);
+    set_tss(dev, 0, 17, old_min);
+}
+
 unsafe extern "fastcall" fn hook_d3d_draw_44(
     this: usize,
     _edx: usize,
@@ -1028,13 +1264,15 @@ unsafe extern "fastcall" fn hook_d3d_draw_44(
         dhs.push(dh);
     }
     let orig50: D3dDraw50Fn = std::mem::transmute(ORIG_D3D_50.load(Ordering::Relaxed));
-    orig50(
-        this, 0, tex, count,
-        nxs.as_ptr(), nys.as_ptr(),
-        zxs.as_ptr(), zxs.as_ptr(),
-        sws.as_ptr(), shs.as_ptr(),
-        dws.as_ptr(), dhs.as_ptr(),
-    );
+    with_ui_2d_filter(this, || {
+        orig50(
+            this, 0, tex, count,
+            nxs.as_ptr(), nys.as_ptr(),
+            zxs.as_ptr(), zxs.as_ptr(),
+            sws.as_ptr(), shs.as_ptr(),
+            dws.as_ptr(), dhs.as_ptr(),
+        );
+    });
 }
 
 unsafe extern "fastcall" fn hook_d3d_draw_4c(
@@ -1078,12 +1316,14 @@ unsafe extern "fastcall" fn hook_d3d_draw_4c(
         dhs.push(dh);
     }
     let orig50: D3dDraw50Fn = std::mem::transmute(ORIG_D3D_50.load(Ordering::Relaxed));
-    orig50(
-        this, 0, tex, count,
-        nxs.as_ptr(), nys.as_ptr(),
-        src_x, src_y, u2s.as_ptr(), v2s.as_ptr(),
-        dws.as_ptr(), dhs.as_ptr(),
-    );
+    with_ui_2d_filter(this, || {
+        orig50(
+            this, 0, tex, count,
+            nxs.as_ptr(), nys.as_ptr(),
+            src_x, src_y, u2s.as_ptr(), v2s.as_ptr(),
+            dws.as_ptr(), dhs.as_ptr(),
+        );
+    });
 }
 
 unsafe extern "fastcall" fn hook_d3d_draw_50(
@@ -1126,12 +1366,14 @@ unsafe extern "fastcall" fn hook_d3d_draw_50(
         dws.push(dw);
         dhs.push(dh);
     }
-    orig50(
-        this, 0, tex, count,
-        nxs.as_ptr(), nys.as_ptr(),
-        src_x, src_y, src_w, src_h,
-        dws.as_ptr(), dhs.as_ptr(),
-    );
+    with_ui_2d_filter(this, || {
+        orig50(
+            this, 0, tex, count,
+            nxs.as_ptr(), nys.as_ptr(),
+            src_x, src_y, src_w, src_h,
+            dws.as_ptr(), dhs.as_ptr(),
+        );
+    });
 }
 
 // --- Native Direct3D 7 Smooth Vector HD Minimap Arrows (works in BOTH Fullscreen & Windowed!) ---
@@ -1312,6 +1554,49 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
     }
 }
 
+unsafe fn draw_race_mod_hud_banner(renderer: usize) {
+    let rmod = IN_GAME_RACE_MOD.load(Ordering::Relaxed);
+    if rmod == 0 || renderer < 0x10000 {
+        return;
+    }
+    let Some(app_u32) = safe_read_u32(0x004E_827C) else { return };
+    if app_u32 < 0x10000 {
+        return;
+    }
+    let Some(font_u32) = safe_read_u32(app_u32 as usize + 0x5037C) else { return };
+    if font_u32 < 0x10000 {
+        return;
+    }
+    let msg: String = if rmod == 1 {
+        "GHOST MODE (NO CAR COLLISIONS)".to_string()
+    } else {
+        tick_eliminator();
+        let lock = ELIM_STATE.get_or_init(|| Mutex::new(EliminatorState::default()));
+        let Ok(st) = lock.lock() else { return };
+        let banner_live = st.banner_until.map(|u| Instant::now() < u).unwrap_or(false);
+        if st.player_out || st.player_won || (banner_live && !st.last_banner.is_empty()) {
+            st.last_banner.clone()
+        } else if let Some(next_t) = st.next_elim_at {
+            let secs = next_t.saturating_duration_since(Instant::now()).as_secs();
+            let left = st.total_cars.saturating_sub(st.eliminated_players.len());
+            format!("ELIMINATOR: NEXT OUT IN {}s  ({}/{} LEFT)", secs, left, st.total_cars)
+        } else {
+            return;
+        }
+    };
+    let Ok(cmsg) = CString::new(msg.as_str()) else { return };
+    let rw = *((renderer + 0x0C) as *const i32) as f32;
+    let rh = *((renderer + 0x10) as *const i32) as f32;
+    let s = current_ui_scale();
+    let vw = (rw / s).round() as i32;
+    let vh = (rh / s).round() as i32;
+    let est_w = (msg.len() as i32) * 8;
+    let x = ((vw - est_w) / 2).max(16);
+    let y = (vh - 28).max(20);
+    let draw_txt: FontDrawTextFn = std::mem::transmute(VA_FONT_DRAW_TEXT);
+    draw_txt(font_u32 as usize, 0, renderer, x, y, cmsg.as_ptr());
+}
+
 unsafe extern "fastcall" fn hook_minimap_draw_sprites(
     font: usize,
     _edx: usize,
@@ -1328,6 +1613,7 @@ unsafe extern "fastcall" fn hook_minimap_draw_sprites(
         // Arrows telemetry cave emitted 0 font sprites and published car positions/angles in BSS!
         draw_d3d_minimap_arrows(renderer);
     }
+    draw_race_mod_hud_banner(renderer);
 }
 
 unsafe fn patch_rel32(site: usize, opcode: u8, target: usize) {
@@ -1371,25 +1657,26 @@ unsafe fn install_early_hooks() {
         return;
     }
     // Verify we are inside Big Scale Racing.exe (check expected opcodes before patching!)
-    if *(VA_SR_SPACER_CALL as *const u8) != 0xE8 || *(VA_HUD_ANCHOR_4 as *const u8) != 0x83 {
+    if *(VA_DISP_SPACER_CALL as *const u8) != 0xE8 || *(VA_HUD_ANCHOR_4 as *const u8) != 0x83 {
         return;
     }
     // 1. IAT CreateFileA hook (Reverse track + AI presets redirector)
     let orig_cf = patch_ptr(VA_IAT_CREATE_FILE_A, hook_create_file_a as *const () as usize);
     ORIG_CREATE_FILE_A.store(orig_cf, Ordering::Relaxed);
 
-    // 2. Native categorized menu injection hooks (Single Race + Time Trial)
+    // 2. Native menu injection hooks (OPTIONS->DISPLAY + QUICK RACE + TIME TRIAL)
+    patch_rel32(VA_DISP_SPACER_CALL, 0xE8, hook_disp_spacer as *const () as usize);
     patch_rel32(VA_SR_AFTER_TRACK, 0xE8, hook_sr_after_track as *const () as usize);
     patch_rel32(VA_SR_AFTER_OPP, 0xE8, hook_sr_after_opp as *const () as usize);
-    patch_rel32(VA_SR_SPACER_CALL, 0xE8, hook_sr_spacer as *const () as usize);
     patch_rel32(VA_TT_AFTER_TRACK, 0xE8, hook_tt_after_track as *const () as usize);
 
-    // 2b. Quick Race Starting Grid Position hooks (BACK / MIDDLE / FRONT / RANDOM)
+    // 2b. Quick Race Starting Grid Position & Ghost Mode hooks
     patch_rel32(VA_QR_ADD_AI_1, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_AI_2, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
+    patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
 
-    // 3. UI / HUD scaling hooks (HUD anchors 0x457870/0x457940 + Menu::CalcWindowPos + D3D 2D vtable)
+    // 3. UI / HUD scaling, Widescreen 16:9 / FOV, and D3D7 arrows hooks
     for &site in &VA_CALLS_HUD_ANCHOR_5 {
         patch_rel32(site, 0xE8, hook_hud_anchor_5 as *const () as usize);
     }
@@ -1400,6 +1687,8 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_CALL_MINIMAP_SPRITES, 0xE8, hook_minimap_draw_sprites as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_1, 0xE8, hook_menu_calc_pos as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_2, 0xE8, hook_menu_calc_pos as *const () as usize);
+    patch_rel32(VA_CALL_PROJ_3D_1, 0xE8, hook_set_proj_3d as *const () as usize);
+    patch_rel32(VA_CALL_PROJ_3D_2, 0xE8, hook_set_proj_3d as *const () as usize);
 
     let o44 = patch_ptr(VA_D3D_VTABLE + 0x44, hook_d3d_draw_44 as *const () as usize);
     let o4c = patch_ptr(VA_D3D_VTABLE + 0x4C, hook_d3d_draw_4c as *const () as usize);
@@ -1594,6 +1883,16 @@ unsafe fn maybe_log_race_diagnostics() {
     if LAST_RACE_SIG.swap(sig, Ordering::Relaxed) == sig {
         return;
     }
+    // If this race was NOT started via Quick Race (e.g. Time Trial / Championship), clear QR-specific pointers
+    if CURRENT_RACE_PTR.load(Ordering::Relaxed) != r {
+        PLAYER1_OBJ.store(0, Ordering::Relaxed);
+        PLAYER1_MODEL_DATA.store(0, Ordering::Relaxed);
+        if let Some(lock) = ELIM_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                *st = EliminatorState::default();
+            }
+        }
+    }
     // Also ensure minimap red dots are reversed in Time Trial / non-QuickRace modes!
     if IN_GAME_REVERSE.load(Ordering::Relaxed) != 0 {
         sync_race_minimap_dots(r, true);
@@ -1779,7 +2078,7 @@ fn orig() -> &'static OrigFns {
         }
         log_msg("Loaded bamms_orig.dll! Press Insert to open Numpad Mod Menu.");
         SetUnhandledExceptionFilter(Some(bsr_crash_filter));
-        log_debug("=== BSR Diagnostic & Crash Logger v0.9 initialized ===");
+        log_debug("=== BSR Mod Suite Runtime v1.0 initialized ===");
         install_early_hooks();
         ensure_ini_loaded();
         start_overlay_thread();
@@ -1896,7 +2195,7 @@ fn start_overlay_thread() {
             SetLayeredWindowAttributes(hwnd, 0, 230, LWA_ALPHA);
         }
 
-        show_toast("BSR Live Mod Menu v0.4 gotowe! [Insert]");
+        show_toast("BSR Mod Suite v1.0 gotowe! [Insert]");
 
         let keys = [VK_INSERT, VK_NUMPAD8, VK_NUMPAD2, VK_NUMPAD4, VK_NUMPAD6, VK_NUMPAD5];
         let mut prev = [false; 6];
@@ -1986,445 +2285,6 @@ fn start_overlay_thread() {
     });
 }
 
-// --- Smooth 60 FPS Continuous-Angle HD Minimap Arrows Overlay (reads Data\minimap_arrow.tga) ---
-
-const MM_BSS_PUB_CNT: usize = 0x0052_6D3C;
-const MM_BSS_SEQ: usize = 0x0052_6D40;
-const MM_BSS_ITEMS: usize = 0x0052_6D48;
-const MM_OVL_W: i32 = 960;
-const MM_OVL_H: i32 = 600;
-const ULW_ALPHA: u32 = 0x02;
-const AC_SRC_OVER: u8 = 0x00;
-const AC_SRC_ALPHA: u8 = 0x01;
-
-struct ArrowSprite {
-    w: usize,
-    h: usize,
-    rgba: Vec<u8>,
-}
-
-fn load_arrow_tga() -> ArrowSprite {
-    if let Ok(raw) = std::fs::read("Data\\minimap_arrow.tga") {
-        if raw.len() >= 18 {
-            let id_len = raw[0] as usize;
-            let img_type = raw[2];
-            let w = u16::from_le_bytes([raw[12], raw[13]]) as usize;
-            let h = u16::from_le_bytes([raw[14], raw[15]]) as usize;
-            let bpp = raw[16];
-            let desc = raw[17];
-            let off = 18 + id_len;
-            if img_type == 2 && bpp == 32 && w > 0 && h > 0 && w <= 128 && h <= 128 && raw.len() >= off + w * h * 4 {
-                let top_down = (desc & 0x20) != 0;
-                let mut rgba = vec![0u8; w * h * 4];
-                for y in 0..h {
-                    let sy = if top_down { y } else { h - 1 - y };
-                    for x in 0..w {
-                        let s = off + (sy * w + x) * 4;
-                        let d = (y * w + x) * 4;
-                        rgba[d] = raw[s + 2];     // R
-                        rgba[d + 1] = raw[s + 1]; // G
-                        rgba[d + 2] = raw[s];     // B
-                        rgba[d + 3] = raw[s + 3]; // A
-                    }
-                }
-                log_debug(&format!("[MinimapHD] Loaded Data\\minimap_arrow.tga ({}x{})", w, h));
-                return ArrowSprite { w, h, rgba };
-            }
-        }
-    }
-    let w = 32usize;
-    let h = 32usize;
-    let mut rgba = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let px = x as f32 - 15.5;
-            let py = (y as f32 - 15.5).abs();
-            let in_o = px <= 13.0 && px >= -10.5 && py <= (13.0 - px) * 0.48 && (px > -5.5 || py > (-5.5 - px) * 1.4);
-            let in_i = px <= 9.5 && px >= -8.0 && py <= (9.5 - px) * 0.44 && (px > -3.5 || py > (-3.5 - px) * 1.4);
-            if in_o {
-                let v = if in_i { 255u8 } else { 20u8 };
-                let d = (y * w + x) * 4;
-                rgba[d] = v;
-                rgba[d + 1] = v;
-                rgba[d + 2] = v;
-                rgba[d + 3] = 255;
-            }
-        }
-    }
-    ArrowSprite { w, h, rgba }
-}
-
-struct EnumState {
-    pid: u32,
-    found: HWnd,
-    best_area: i64,
-}
-
-unsafe extern "system" fn enum_game_win_cb(hwnd: HWnd, lparam: LParam) -> i32 {
-    let st = &mut *(lparam as *mut EnumState);
-    if IsWindowVisible(hwnd) == 0 {
-        return 1;
-    }
-    let mut wpid: u32 = 0;
-    GetWindowThreadProcessId(hwnd, &mut wpid);
-    if wpid != st.pid {
-        return 1;
-    }
-    let mut cls = [0u8; 64];
-    let n = GetClassNameA(hwnd, cls.as_mut_ptr() as *mut c_char, 63) as usize;
-    let cname = std::str::from_utf8(&cls[..n]).unwrap_or("");
-    if cname == "BSRModMenuNumpad" || cname == "BSRMinimapArrowsHD" {
-        return 1;
-    }
-    let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-    if GetClientRect(hwnd, &mut rc) != 0 {
-        let w = (rc.right - rc.left) as i64;
-        let h = (rc.bottom - rc.top) as i64;
-        if w >= 320 && h >= 200 && w * h > st.best_area {
-            st.best_area = w * h;
-            st.found = hwnd;
-        }
-    }
-    1
-}
-
-unsafe fn find_game_hwnd(pid: u32) -> HWnd {
-    let mut st = EnumState { pid, found: ptr::null_mut(), best_area: 0 };
-    EnumWindows(enum_game_win_cb, (&mut st as *mut EnumState) as LParam);
-    st.found
-}
-
-fn role_tint_and_size(role: u32) -> ((f32, f32, f32), f32, u8) {
-    match role {
-        0x34 => ((0.12, 0.96, 0.30), 19.0, 4), // Player: Bright Green (always on top!)
-        0x52 => ((0.98, 0.16, 0.22), 18.0, 3), // Leader #1: Bright Red
-        0x48 => ((1.00, 0.84, 0.10), 17.0, 2), // Ahead of player: Bright Gold
-        0x3E => ((0.22, 0.62, 1.00), 17.0, 1), // Behind player: Vibrant Blue
-        _    => ((0.95, 0.97, 1.00), 14.5, 0), // Other AI: Crisp White
-    }
-}
-
-fn blit_rotated_arrow(
-    dst: &mut [u32],
-    dw: i32,
-    dh: i32,
-    spr: &ArrowSprite,
-    cx: f32,
-    cy: f32,
-    angle: f32,
-    tint: (f32, f32, f32),
-    dst_size: f32,
-) {
-    if !cx.is_finite() || !cy.is_finite() {
-        return;
-    }
-    let ang = if angle.is_finite() { angle } else { 0.0 };
-    let half = dst_size * 0.62;
-    let x0 = ((cx - half).floor() as i32).max(0);
-    let x1 = ((cx + half).ceil() as i32).min(dw - 1);
-    let y0 = ((cy - half).floor() as i32).max(0);
-    let y1 = ((cy + half).ceil() as i32).min(dh - 1);
-    if x0 > x1 || y0 > y1 {
-        return;
-    }
-    let cos_a = ang.cos();
-    let sin_a = ang.sin();
-    let scale = (spr.w as f32) / dst_size;
-    let sw_f = spr.w as f32;
-    let sh_f = spr.h as f32;
-    let sw = spr.w as i32;
-    let sh = spr.h as i32;
-
-    for py in y0..=y1 {
-        let ry = (py as f32 + 0.5) - cy;
-        for px in x0..=x1 {
-            let rx = (px as f32 + 0.5) - cx;
-            let ux = (rx * cos_a + ry * sin_a) * scale + sw_f * 0.5 - 0.5;
-            let uy = (-rx * sin_a + ry * cos_a) * scale + sh_f * 0.5 - 0.5;
-            let ix = ux.floor() as i32;
-            let iy = uy.floor() as i32;
-            if ix < -1 || iy < -1 || ix >= sw || iy >= sh {
-                continue;
-            }
-            let fx = ux - ix as f32;
-            let fy = uy - iy as f32;
-
-            let sample = |sx: i32, sy: i32| -> [f32; 4] {
-                if sx < 0 || sy < 0 || sx >= sw || sy >= sh {
-                    [0.0; 4]
-                } else {
-                    let o = ((sy as usize) * spr.w + (sx as usize)) * 4;
-                    [
-                        spr.rgba[o] as f32,
-                        spr.rgba[o + 1] as f32,
-                        spr.rgba[o + 2] as f32,
-                        spr.rgba[o + 3] as f32,
-                    ]
-                }
-            };
-            let c00 = sample(ix, iy);
-            let c10 = sample(ix + 1, iy);
-            let c01 = sample(ix, iy + 1);
-            let c11 = sample(ix + 1, iy + 1);
-            let w00 = (1.0 - fx) * (1.0 - fy);
-            let w10 = fx * (1.0 - fy);
-            let w01 = (1.0 - fx) * fy;
-            let w11 = fx * fy;
-
-            let sa = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) / 255.0;
-            if sa <= 0.01 {
-                continue;
-            }
-            let sr = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * tint.0;
-            let sg = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * tint.1;
-            let sb = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * tint.2;
-
-            let idx = (py * dw + px) as usize;
-            let dp = dst[idx];
-            let db = (dp & 0xFF) as f32;
-            let dg = ((dp >> 8) & 0xFF) as f32;
-            let dr = ((dp >> 16) & 0xFF) as f32;
-            let da = ((dp >> 24) & 0xFF) as f32;
-
-            let inv = 1.0 - sa;
-            let ob = (sb * sa + db * inv).min(255.0) as u32;
-            let og = (sg * sa + dg * inv).min(255.0) as u32;
-            let or = (sr * sa + dr * inv).min(255.0) as u32;
-            let oa = (sa * 255.0 + da * inv).min(255.0) as u32;
-            dst[idx] = (oa << 24) | (or << 16) | (og << 8) | ob;
-        }
-    }
-}
-
-unsafe extern "system" fn arrow_wnd_proc(hwnd: HWnd, msg: u32, w: WParam, l: LParam) -> LResult {
-    DefWindowProcA(hwnd, msg, w, l)
-}
-
-fn start_minimap_arrow_thread() {
-    if ARROW_THREAD_STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    thread::spawn(|| unsafe {
-        let sprite = load_arrow_tga();
-        let hinst = GetModuleHandleA(ptr::null());
-        let cls_name = b"BSRMinimapArrowsHD\0";
-        let wc = WndClassA {
-            style: 0,
-            lpfn_wnd_proc: arrow_wnd_proc,
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            h_instance: hinst,
-            h_icon: ptr::null_mut(),
-            h_cursor: ptr::null_mut(),
-            hbr_background: ptr::null_mut(),
-            lpsz_menu_name: ptr::null(),
-            lpsz_class_name: cls_name.as_ptr() as *const c_char,
-        };
-        RegisterClassA(&wc);
-
-        let hwnd = CreateWindowExA(
-            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            cls_name.as_ptr() as *const c_char,
-            b"BSR HD Arrows\0".as_ptr() as *const c_char,
-            WS_POPUP,
-            0,
-            0,
-            MM_OVL_W,
-            MM_OVL_H,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            hinst,
-            ptr::null_mut(),
-        );
-        if hwnd.is_null() {
-            log_debug(&format!("[MinimapHD] ERROR: CreateWindowExA failed, err={}", GetLastError()));
-            return;
-        }
-
-        let screen_dc = GetDC(ptr::null_mut());
-        let mem_dc = CreateCompatibleDC(screen_dc);
-        let bmi = BitmapInfo {
-            bmi_header: BitmapInfoHeader {
-                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                bi_width: MM_OVL_W,
-                bi_height: -MM_OVL_H,
-                bi_planes: 1,
-                bi_bit_count: 32,
-                bi_compression: 0,
-                bi_size_image: 0,
-                bi_x_pels_per_meter: 0,
-                bi_y_pels_per_meter: 0,
-                bi_clr_used: 0,
-                bi_clr_important: 0,
-            },
-            bmi_colors: [0],
-        };
-        let mut bits_ptr: *mut c_void = ptr::null_mut();
-        let hbmp = CreateDIBSection(mem_dc, &bmi, 0, &mut bits_ptr, ptr::null_mut(), 0);
-        if hbmp.is_null() || bits_ptr.is_null() {
-            log_debug(&format!("[MinimapHD] ERROR: CreateDIBSection failed, err={}", GetLastError()));
-            DeleteDC(mem_dc);
-            ReleaseDC(ptr::null_mut(), screen_dc);
-            return;
-        }
-        let _old_bmp = SelectObject(mem_dc, hbmp);
-        ReleaseDC(ptr::null_mut(), screen_dc);
-        log_debug(&format!("[MinimapHD] Overlay ready: hwnd=0x{:X} hbmp=0x{:X}", hwnd as usize, hbmp as usize));
-
-        let my_pid = GetCurrentProcessId();
-        let mut game_hwnd: HWnd = ptr::null_mut();
-        let mut last_seq: u32 = 0;
-        let mut last_active: Option<Instant> = None;
-        let mut visible = false;
-        let mut logged_active = false;
-        let mut logged_hidden = false;
-        let mut logged_no_seq = false;
-        let mut race_seen_at: Option<Instant> = None;
-        let mut cars_buf: [(f32, f32, f32, u32, u8); 36] = [(0.0, 0.0, 0.0, 0, 0); 36];
-
-        loop {
-            let mut msg: Msg = std::mem::zeroed();
-            while PeekMessageA(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                TranslateMessage(&msg);
-                DispatchMessageA(&msg);
-            }
-
-            let seq = safe_read_u32(MM_BSS_SEQ).unwrap_or(0);
-            if seq != last_seq && seq != 0 {
-                last_seq = seq;
-                last_active = Some(Instant::now());
-            } else if seq == 0 && !logged_no_seq && LAST_RACE_SIG.load(Ordering::Relaxed) != 0 {
-                let t0 = *race_seen_at.get_or_insert_with(Instant::now);
-                if t0.elapsed() > Duration::from_secs(3) {
-                    log_debug("[MinimapHD] WARN: Race active >3s but MM_BSS_SEQ=0 (minimap arrows cave not firing?)");
-                    logged_no_seq = true;
-                }
-            }
-
-            let is_racing = last_active
-                .map(|t| t.elapsed() < Duration::from_millis(260))
-                .unwrap_or(false);
-            if is_racing {
-                if game_hwnd.is_null() || IsWindowVisible(game_hwnd) == 0 {
-                    game_hwnd = find_game_hwnd(my_pid);
-                }
-                let fg = GetForegroundWindow();
-                let mut fg_pid: u32 = 0;
-                if !fg.is_null() {
-                    GetWindowThreadProcessId(fg, &mut fg_pid);
-                }
-                let iconic = !game_hwnd.is_null() && IsIconic(game_hwnd) != 0;
-                let other_app_fg = fg_pid != 0 && fg_pid != my_pid;
-                let show_ok = !iconic && !other_app_fg;
-                if show_ok {
-                    let count = safe_read_u32(MM_BSS_PUB_CNT).unwrap_or(0).min(36) as usize;
-                    let mut n_cars = 0usize;
-                    for i in 0..count {
-                        let base = MM_BSS_ITEMS + i * 16;
-                        if let (Some(sx), Some(sy), Some(ang), Some(role)) = (
-                            safe_read_f32(base),
-                            safe_read_f32(base + 4),
-                            safe_read_f32(base + 8),
-                            safe_read_u32(base + 12),
-                        ) {
-                            let (_tint, _sz, prio) = role_tint_and_size(role);
-                            cars_buf[n_cars] = (sx, sy, ang, role, prio);
-                            n_cars += 1;
-                        }
-                    }
-
-                    cars_buf[..n_cars].sort_by_key(|c| c.4);
-
-                    let mut pt_dst = Point { x: 0, y: 0 };
-                    let mut rc = Rect { left: 0, top: 0, right: 0, bottom: 0 };
-                    if !game_hwnd.is_null() {
-                        ClientToScreen(game_hwnd, &mut pt_dst);
-                        GetClientRect(game_hwnd, &mut rc);
-                    }
-                    let client_w = (rc.right - rc.left).max(1);
-                    let client_h = (rc.bottom - rc.top).max(1);
-
-                    let ui_s = current_ui_scale();
-                    let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (MM_OVL_W * MM_OVL_H) as usize);
-                    pixels.fill(0);
-
-                    for &(sx, sy, ang, role, _prio) in &cars_buf[..n_cars] {
-                        let (tint, sz, _) = role_tint_and_size(role);
-                        // 4Space D3D renders into client_h with Y=0 at bottom (+3.0 virtual px centers on road)
-                        let win_x = sx * ui_s;
-                        let win_y = client_h as f32 - (sy + 3.0) * ui_s;
-                        let win_ang = -ang;
-                        let scaled_sz = sz * ui_s.powf(0.70);
-                        blit_rotated_arrow(pixels, MM_OVL_W, MM_OVL_H, &sprite, win_x, win_y, win_ang, tint, scaled_sz);
-                    }
-
-                    let pt_src = Point { x: 0, y: 0 };
-                    let sz_win = Size { cx: MM_OVL_W, cy: MM_OVL_H };
-                    let blend = BlendFunction {
-                        blend_op: AC_SRC_OVER,
-                        blend_flags: 0,
-                        source_constant_alpha: 255,
-                        alpha_format: AC_SRC_ALPHA,
-                    };
-                    let ulw_ret = UpdateLayeredWindow(
-                        hwnd,
-                        ptr::null_mut(),
-                        &pt_dst,
-                        &sz_win,
-                        mem_dc,
-                        &pt_src,
-                        0,
-                        &blend,
-                        ULW_ALPHA,
-                    );
-                    if !visible {
-                        SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                        visible = true;
-                    }
-                    if !logged_active && n_cars > 0 {
-                        let c0 = cars_buf[0];
-                        let wx0 = c0.0 * ui_s;
-                        let wy0 = client_h as f32 - c0.1 * ui_s;
-                        let err = if ulw_ret == 0 { GetLastError() } else { 0 };
-                        log_debug(&format!(
-                            "[MinimapHD] ACTIVE: seq={} cars={} scale={:.2} pt=({},{}) rc=({}x{}) car0_win=({:.1},{:.1},ang={:.2},role=0x{:X}) ulw={} err={}",
-                            seq, n_cars, ui_s, pt_dst.x, pt_dst.y,
-                            client_w, client_h,
-                            wx0, wy0, -c0.2, c0.3, ulw_ret, err
-                        ));
-                        logged_active = true;
-                    }
-                } else {
-                    if !logged_hidden {
-                        log_debug(&format!(
-                            "[MinimapHD] HIDDEN: game_hwnd=0x{:X} iconic={} fg_pid={} my_pid={}",
-                            game_hwnd as usize, iconic, fg_pid, my_pid
-                        ));
-                        logged_hidden = true;
-                    }
-                    if visible {
-                        ShowWindow(hwnd, SW_HIDE);
-                        visible = false;
-                    }
-                }
-            } else if visible {
-                ShowWindow(hwnd, SW_HIDE);
-                visible = false;
-            }
-
-            thread::sleep(Duration::from_millis(16));
-        }
-    });
-}
-
 unsafe fn apply_live_mods(model_data_ptr: usize) {
     if model_data_ptr < 0x10000 {
         return;
@@ -2461,6 +2321,78 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
         }
     };
 
+    // 1. Eliminator mode: cut engine & apply drag to eliminated cars!
+    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
+        if let Some(lock) = ELIM_STATE.get() {
+            if let Ok(st) = lock.lock() {
+                if st.eliminated_models.contains(&model_data_ptr) {
+                    *data.add(IDX_ENG_TC_MX) = 0.0;
+                    *data.add(IDX_ENG_TC_RT) = 0.0;
+                    *data.add(IDX_ENG_RP_MX) = 100.0;
+                    *data.add(IDX_ENG_RP_RT) = 100.0;
+                    *data.add(IDX_BRAKE_MAX) = base.brake_max * 3.0;
+                    return;
+                }
+            }
+        }
+    }
+
+    // 2. Lazily resolve Player1's model_data pointer if Quick Race initialized CarPhysics after AddCar
+    let mut p1_md = PLAYER1_MODEL_DATA.load(Ordering::Relaxed);
+    if p1_md == 0 {
+        let p1_obj = PLAYER1_OBJ.load(Ordering::Relaxed);
+        if p1_obj >= 0x10000 {
+            let resolved = resolve_player_model_data(p1_obj);
+            if resolved != 0 {
+                PLAYER1_MODEL_DATA.store(resolved, Ordering::Relaxed);
+                p1_md = resolved;
+                log_debug(&format!("[BSR Mod] Resolved Player1 model_data=0x{:08X}", resolved));
+            }
+        }
+    }
+
+    let is_player = (p1_md == 0) || (model_data_ptr == p1_md);
+    if !is_player {
+        // 3. Real physical AI Skill boost (distinguishes AI cars from Player1!)
+        let tier = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
+        // (torque_mul, grip_mul): Easy 0.78x/0.88x .. OEM 1.00x/1.00x .. Nightmare 1.22x/1.18x
+        let (ai_torque, ai_grip) = [
+            (0.78, 0.88),
+            (1.00, 1.00),
+            (1.06, 1.05),
+            (1.13, 1.10),
+            (1.22, 1.18),
+        ][tier];
+
+        let tc = base.tc_mx * ai_torque;
+        *data.add(IDX_ENG_TC_MX) = tc;
+        *data.add(IDX_ENG_TC_RT) = tc;
+        *data.add(IDX_ENG_RP_MX) = base.rp_mx;
+        *data.add(IDX_ENG_RP_RT) = base.rp_mx;
+        *data.add(IDX_CGRAV_Z) = base.grav_z;
+        *data.add(IDX_ENG_PW_FR) = base.pw_fr;
+        *data.add(IDX_ENG_PW_RR) = base.pw_rr;
+        *data.add(IDX_BRAKE_MAX) = base.brake_max;
+        *data.add(IDX_STEER_RAT) = base.steer_rat;
+        *data.add(IDX_AST_MAX) = base.ast_max;
+
+        *data.add(IDX_MUL900) = base.mul900 * ai_grip;
+        *data.add(IDX_MUH900) = base.muh900 * ai_grip;
+        *data.add(IDX_MUN_2100) = base.mun2100 * ai_grip;
+        *data.add(IDX_MUN_2200) = base.mun2100 * ai_grip;
+        *data.add(IDX_MURD_2100) = ai_grip;
+        *data.add(IDX_MURD_2200) = ai_grip;
+
+        *data.add(IDX_MUL950) = base.mul950 * ai_grip;
+        *data.add(IDX_MUH950) = base.muh950 * ai_grip;
+        *data.add(IDX_MUN_2300) = base.mun2300 * ai_grip;
+        *data.add(IDX_MUN_2400) = base.mun2300 * ai_grip;
+        *data.add(IDX_MURD_2300) = ai_grip;
+        *data.add(IDX_MURD_2400) = ai_grip;
+        return;
+    }
+
+    // 4. Player1 Live Mod Menu (Insert) settings
     let c = *cfg_lock().lock().unwrap();
 
     let tc = base.tc_mx * c.torque_mul;
