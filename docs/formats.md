@@ -45,7 +45,7 @@ Key offsets in `bamms_*_high.bin`:
 ## 3. Executable & DLL Patch Offsets (`Big Scale Racing.exe` v1.11 B, ImageBase `0x00400000`)
 - **`0x31DC8`**: Single Race default max opponents spinner (`0x07` = 7 AI / 8 cars)
 - **`0x3DED5`**: `morecars` cheat max opponents (`0x0A` = 10 AI / 11 cars)
-- **`0x39BEB`**: Open Race max cars per class (`0x02` = 2 per class × 10 classes = 20 cars cap; raise to `0x1F` for up to 32 cars)
+- **`0x39BED`**: Open Race max cars per class (`0x02` = 2 per class × 10 classes = 20 cars cap; raise to `0x1F` for up to 32 cars)
 - **`0x37074`**: Race length `"20 MINS"` duration in minutes (`uint32`, default `20`)
 - **`0x5948A` & `0x594CD`**: References to HUD position string pointer table (`0x004DE4D8`, originally only 12 entries `"1"`..`"12"`, causing `0xc0000005` crash at `0x0047AACB` on 13+ cars). Relocated to `.rdata` cave at `0x004D4C00` (`0xD4C00`) with 33 entries (`""`, `"1"`..`"32"`).
 - **`bamms.dll` `0x91D80`**: Fortran `sqrt` domain-error branch (`DB 2D 80 DE 10 10` → `D9 EE 5A C3 90 90`, returning `0.0` instead of crashing with `run-time error M6201: MATH - sqrt: DOMAIN error`).
