@@ -21,7 +21,14 @@ VA_EMPTY_STRING     = 0x004E739C
 
 # bamms.dll offsets
 OFF_BAMMS_SQRT_ERR  = 0x91D80   # Original: DB 2D 80 DE 10 10 (fld NaN -> Fortran M6201 crash)
+BAMMS_SQRT_ORIG     = bytes([0xDB, 0x2D, 0x80, 0xDE, 0x10, 0x10])
 BAMMS_SQRT_PATCH    = bytes([0xD9, 0xEE, 0x5A, 0xC3, 0x90, 0x90])  # fldz; pop edx; ret; nop; nop
+
+
+def _bamms_engine_path(game_root: Path) -> Path:
+    """When our Rust Mod Menu proxy is installed as bamms.dll, target bamms_orig.dll."""
+    orig = game_root / "bamms_orig.dll"
+    return orig if orig.exists() else (game_root / "bamms.dll")
 
 
 @dataclass
@@ -35,10 +42,13 @@ class PatchStatus:
 
 def read_status(game_root: Path) -> PatchStatus:
     exe = (game_root / "Big Scale Racing.exe").read_bytes()
-    dll = (game_root / "bamms.dll").read_bytes()
+    dll = _bamms_engine_path(game_root).read_bytes()
     ref1 = struct.unpack_from("<I", exe, OFF_HUD_POS_REF1)[0]
     mins = struct.unpack_from("<I", exe, OFF_RACELEN_20MIN)[0]
-    sqrt_ok = dll[OFF_BAMMS_SQRT_ERR:OFF_BAMMS_SQRT_ERR + 6] == BAMMS_SQRT_PATCH
+    sqrt_ok = (
+        len(dll) >= OFF_BAMMS_SQRT_ERR + 6
+        and dll[OFF_BAMMS_SQRT_ERR:OFF_BAMMS_SQRT_ERR + 6] == BAMMS_SQRT_PATCH
+    )
     return PatchStatus(
         default_max_opp=exe[OFF_DEFAULT_MAX_OPP],
         morecars_max_opp=exe[OFF_MORECARS_OPP],
@@ -78,13 +88,16 @@ def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: in
 
 
 def apply_bamms_sqrt_guard(game_root: Path, enable: bool) -> None:
-    dll_path = game_root / "bamms.dll"
+    dll_path = _bamms_engine_path(game_root)
     if not enable:
         backup = game_root / "!Backup_oem" / "bamms.dll"
         if backup.exists():
             shutil.copy2(backup, dll_path)
         return
     buf = bytearray(dll_path.read_bytes())
+    cur = bytes(buf[OFF_BAMMS_SQRT_ERR:OFF_BAMMS_SQRT_ERR + 6])
+    if cur not in (BAMMS_SQRT_ORIG, BAMMS_SQRT_PATCH):
+        raise ValueError(f"Nieoczekiwane bajty w {dll_path.name} @ 0x{OFF_BAMMS_SQRT_ERR:X}: {cur.hex()}")
     buf[OFF_BAMMS_SQRT_ERR:OFF_BAMMS_SQRT_ERR + 6] = BAMMS_SQRT_PATCH
     dll_path.write_bytes(buf)
 
