@@ -44,7 +44,7 @@ class BSRModSuite(tk.Tk):
     def __init__(self, game_root: Path):
         super().__init__()
         self.game_root = game_root
-        self.title("BSR Mod Suite v2.5 — Big Scale Racing")
+        self.title("BSR Mod Suite v2.6 — Big Scale Racing")
         self.geometry("740x680")
         self.resizable(False, False)
         self.configure(bg=BG_DARK)
@@ -492,7 +492,7 @@ class BSRModSuite(tk.Tk):
         self.opp_lbl = ttk.Label(row1, text="19 AI (20 aut)", style="Val.TLabel", width=15, anchor="e")
         self.opp_lbl.pack(side="right")
         tk.Scale(
-            row1, variable=self.opp_var, from_=7, to=23, orient="horizontal", length=210,
+            row1, variable=self.opp_var, from_=7, to=31, orient="horizontal", length=210,
             showvalue=False, bg=BG_CARD, fg=FG_TEXT, troughcolor="#3a3f52",
             activebackground=ACCENT, highlightthickness=0, bd=0,
             command=lambda v: self.opp_lbl.configure(text=f"{int(float(v))} AI ({int(float(v))+1} aut)")
@@ -500,7 +500,7 @@ class BSRModSuite(tk.Tk):
 
         ttk.Label(
             grp1,
-            text="Odblokowuje domyślny limit bez wpisywania 'morecars' + instaluje tablicę pozycji HUD na 32 auta.",
+            text="Odblokowuje limit do 31 AI (32 aut!), zdejmuje limit 2 aut/klasę w Open Race i instaluje HUD 32 aut.",
             style="Muted.TLabel"
         ).pack(anchor="w", padx=10, pady=(0, 8))
 
@@ -561,7 +561,7 @@ class BSRModSuite(tk.Tk):
     def _refresh_patch_status(self):
         try:
             st = read_status(self.game_root)
-            self.opp_var.set(max(7, min(23, st.default_max_opp)))
+            self.opp_var.set(max(7, min(31, st.default_max_opp)))
             self.opp_lbl.configure(text=f"{st.default_max_opp} AI ({st.default_max_opp + 1} aut)")
             self.mins_var.set(max(10, min(120, st.endurance_minutes)))
             self.mins_lbl.configure(text=f"{st.endurance_minutes} min")

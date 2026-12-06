@@ -10,6 +10,7 @@ IMAGE_BASE = 0x00400000
 # Big Scale Racing.exe offsets
 OFF_DEFAULT_MAX_OPP = 0x31DC8   # Default Single Race spinner max (original: 7)
 OFF_MORECARS_OPP    = 0x3DED5   # 'morecars' cheat spinner max (original: 10)
+OFF_OPEN_MAX_PER_CLS = 0x39BEB  # Open Race max cars per class (original: 2 -> capped Open Race at 20 cars!)
 OFF_RACELEN_20MIN   = 0x37074   # 32-bit int minutes for the "20 MINS" slot (original: 20)
 OFF_HUD_POS_REF1    = 0x5948A   # mov eax, [table + eax*4] (Font::GetTextSize)
 OFF_HUD_POS_REF2    = 0x594CD   # mov ecx, [table + eax*4] (Font::DrawText)
@@ -51,9 +52,11 @@ def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: in
     exe_path = game_root / "Big Scale Racing.exe"
     buf = bytearray(exe_path.read_bytes())
 
-    max_opp = max(7, min(23, int(max_opponents)))
+    max_opp = max(7, min(31, int(max_opponents)))
     buf[OFF_DEFAULT_MAX_OPP] = max_opp
     buf[OFF_MORECARS_OPP] = max_opp
+    # Lift Open Race per-class cap (original 2 -> 31) so 21..32 cars actually spawn!
+    buf[OFF_OPEN_MAX_PER_CLS] = 31 if max_opp > 19 else 2
 
     mins = max(1, min(999, int(endurance_minutes)))
     struct.pack_into("<I", buf, OFF_RACELEN_20MIN, mins)
