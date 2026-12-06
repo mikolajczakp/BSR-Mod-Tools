@@ -249,7 +249,14 @@ class TrackEditorWindow(tk.Toplevel):
             if "_aisl" in low or "_aisr" in low:
                 self.borders.append(pts)
             elif "_aii01" in low and not self.ai_line:
-                self.ai_line = pts
+                # BSR AI lines store Bezier triplets [Anchor, HandleIn, HandleOut];
+                # pick the stride-3 subsequence (k=0,1,2) with the shortest smooth path!
+                if len(pts) >= 9 and len(pts) % 3 == 0:
+                    def _poly_len(seq):
+                        return sum(math.hypot(seq[i][0]-seq[i-1][0], seq[i][1]-seq[i-1][1]) for i in range(1, len(seq)))
+                    self.ai_line = min((pts[k::3] for k in (0, 1, 2)), key=_poly_len)
+                else:
+                    self.ai_line = pts
             elif "checkpoint" in low and not low.endswith("p"):
                 m = re.search(r"checkpoint(\d+)$", low)
                 if m and nv >= 4:
@@ -353,16 +360,18 @@ class TrackEditorWindow(tk.Toplevel):
             out_col = "#ff4757" if is_col else ("#ffffff" if is_sel else "#ffa502")
             self.canvas.create_polygon(*poly_c, fill=fill_col, outline=out_col, width=2)
 
-            # Forward arrow from rear-center to front-center
+            # Forward arrow at the front nose only (keeps center completely clear for the number!)
             rad = math.radians(g["angle"])
-            dx = math.cos(rad) * (CAR_LEN * 0.45)
-            dy = math.sin(rad) * (CAR_LEN * 0.45)
-            x0, y0 = self._w2c(g["mx"] - dx * 0.6, g["my"] - dy * 0.6)
-            x1, y1 = self._w2c(g["mx"] + dx * 1.15, g["my"] + dy * 1.15)
+            fx, fy = math.cos(rad), math.sin(rad)
+            x0, y0 = self._w2c(g["mx"] + fx * (CAR_LEN * 0.42), g["my"] + fy * (CAR_LEN * 0.42))
+            x1, y1 = self._w2c(g["mx"] + fx * (CAR_LEN * 0.92), g["my"] + fy * (CAR_LEN * 0.92))
             self.canvas.create_line(x0, y0, x1, y1, fill="#ffd32a" if not is_col else "#ffffff", width=2, arrow=tk.LAST, arrowshape=(7, 9, 3))
 
+            # High-contrast readable number centered inside the car hitbox
             mx, my = self._w2c(g["mx"], g["my"])
-            self.canvas.create_text(mx, my, text=str(g["num"]), fill="#ffffff", font=("Segoe UI", 8, "bold"))
+            fsize = max(8, min(13, int(self.scale * 0.34)))
+            self.canvas.create_text(mx + 1, my + 1, text=str(g["num"]), fill="#000000", font=("Segoe UI", fsize, "bold"))
+            self.canvas.create_text(mx, my, text=str(g["num"]), fill="#ffffff", font=("Segoe UI", fsize, "bold"))
 
     def _on_zoom(self, event):
         factor = 1.18 if event.delta > 0 else (1.0 / 1.18)
