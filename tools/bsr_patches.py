@@ -321,9 +321,9 @@ def upgrade_minimap_font(game_root: Path, mode: str = "numbers") -> list[Path]:
     row_styles_arrows = [
         (105, (235, 240, 250, 255), (15, 18, 25, 255)),   # Other AI (crisp white dart + black outline)
         (93,  (25, 220, 75, 255),   (0, 45, 10, 255)),    # Player (bright green dart + dark outline)
-        (81,  (45, 140, 255, 255),  (255, 255, 255, 255)),# Car behind (vibrant blue dart + white outline)
+        (81,  (45, 140, 255, 255),  (5, 25, 75, 255)),    # Car behind (vibrant blue dart + dark navy outline)
         (69,  (255, 210, 25, 255),  (30, 20, 0, 255)),    # Car ahead (bright gold dart + dark outline)
-        (57,  (240, 35, 45, 255),   (255, 255, 255, 255)),# Leader #1 (bright red dart + white outline)
+        (57,  (240, 35, 45, 255),   (55, 0, 8, 255)),     # Leader #1 (bright red dart + dark crimson outline)
     ]
     arrow_bmps = [_make_arrow_bitmap(d * 45.0) for d in range(8)]
 
