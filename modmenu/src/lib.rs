@@ -150,6 +150,7 @@ extern "system" {
     fn VirtualProtect(addr: *mut c_void, size: usize, new_prot: u32, old_prot: *mut u32) -> i32;
     fn GetFileAttributesA(lp_file_name: *const c_char) -> u32;
     fn GetCurrentProcessId() -> u32;
+    fn GetTickCount() -> u32;
     fn GetLastError() -> u32;
 }
 
@@ -343,11 +344,16 @@ const VA_MENU_GET_ITEM: usize = 0x0041_9710;
 const VA_MENU_CALC_POS: usize = 0x0041_78C0;
 const VA_CALL_MENU_POS_1: usize = 0x0041_92D9;
 const VA_CALL_MENU_POS_2: usize = 0x0041_9879;
+const VA_SR_AFTER_TRACK: usize = 0x0043_1D01;
+const VA_SR_AFTER_OPP: usize = 0x0043_1E02;
 const VA_SR_SPACER_CALL: usize = 0x0043_1E2C;
-const VA_TT_SPACER_CALL: usize = 0x0043_1B7A;
+const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
+const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
+const VA_QR_ADD_AI_1: usize = 0x0043_9F5F;
+const VA_QR_ADD_AI_2: usize = 0x0043_9FB4;
+const VA_QR_ADD_PLAYER: usize = 0x0043_9FD3;
 const VA_GET_SCREEN_SIZE: usize = 0x0047_4770;
 const VA_D3D_VTABLE: usize = 0x004C_EEF0;
-const VA_TRACK_INFO_PTR: usize = 0x004E_9804;
 
 const UI_SCALES: [f32; 5] = [1.00, 1.25, 1.50, 1.75, 2.00];
 const AI_TIER_DIRS: [&str; 5] = ["easy", "normal", "hard", "expert", "nightmare"];
@@ -361,13 +367,16 @@ static ORIG_D3D_50: AtomicUsize = AtomicUsize::new(0);
 
 static IN_GAME_REVERSE: AtomicI32 = AtomicI32::new(0);       // 0=NORMAL, 1=REVERSE
 static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2=HARD, 3=EXPERT, 4=NIGHTMARE
+static IN_GAME_START_POS: AtomicI32 = AtomicI32::new(0);     // 0=BACK(OEM), 1=MIDDLE, 2=FRONT(POLE), 3=RANDOM
 static IN_GAME_UI_SCALE_IDX: AtomicI32 = AtomicI32::new(2);  // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
 
 static SR_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
 static TT_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_AI: AtomicUsize = AtomicUsize::new(0);
+static SR_ITEM_START_POS: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_SCALE: AtomicUsize = AtomicUsize::new(0);
-static TRACK_DOTS_STATE: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+static LAST_DOTS_FLIPPED_RACE: AtomicUsize = AtomicUsize::new(0);
+static SPAWN_QUEUE: OnceLock<Mutex<Vec<(usize, usize, usize)>>> = OnceLock::new();
 
 // Static null-terminated C strings for native in-game menu spinners
 static LBL_DIRECTION: &[u8] = b"DIRECTION\0";
@@ -384,6 +393,14 @@ static OPT_AI_2: &[u8] = b"HARD\0";
 static OPT_AI_3: &[u8] = b"EXPERT\0";
 static OPT_AI_4: &[u8] = b"NIGHTMARE\0";
 static mut OPTS_AI_SKILL: [*const c_char; 5] = [ptr::null(); 5];
+
+static LBL_START_POS: &[u8] = b"START POS\0";
+static HLP_START_POS: &[u8] = b"Choose your starting grid position.\0";
+static OPT_SP_0: &[u8] = b"BACK (OEM)\0";
+static OPT_SP_1: &[u8] = b"MIDDLE\0";
+static OPT_SP_2: &[u8] = b"FRONT (POLE)\0";
+static OPT_SP_3: &[u8] = b"RANDOM\0";
+static mut OPTS_START_POS: [*const c_char; 4] = [ptr::null(); 4];
 
 static LBL_UI_SCALE: &[u8] = b"UI SCALE\0";
 static HLP_UI_SCALE: &[u8] = b"Scale HUD and menus for HD displays.\0";
@@ -411,6 +428,7 @@ fn ensure_ini_loaded() {
                     match key.as_str() {
                         "reverse" => IN_GAME_REVERSE.store(val.clamp(0, 1), Ordering::Relaxed),
                         "ai_difficulty" => IN_GAME_AI_TIER.store(val.clamp(0, 4), Ordering::Relaxed),
+                        "start_pos" => IN_GAME_START_POS.store(val.clamp(0, 3), Ordering::Relaxed),
                         "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
                         _ => {}
                     }
@@ -423,8 +441,9 @@ fn ensure_ini_loaded() {
 fn save_mod_ini() {
     let rev = IN_GAME_REVERSE.load(Ordering::Relaxed).clamp(0, 1);
     let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4);
+    let sp = IN_GAME_START_POS.load(Ordering::Relaxed).clamp(0, 3);
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
-    let body = format!("reverse={}\nai_difficulty={}\nui_scale={}\n", rev, ai, sc);
+    let body = format!("reverse={}\nai_difficulty={}\nstart_pos={}\nui_scale={}\n", rev, ai, sp, sc);
     let _ = std::fs::write("bsr_mod.ini", body);
 }
 
@@ -468,6 +487,16 @@ unsafe fn sync_menu_spinner_values() {
         }
     }
 
+    let sr_sp = SR_ITEM_START_POS.load(Ordering::Relaxed);
+    if sr_sp != 0 && IsBadReadPtr((sr_sp + 0x28) as *const c_void, 4) == 0 {
+        let v = *((sr_sp + 0x28) as *const i32);
+        let cur = IN_GAME_START_POS.load(Ordering::Relaxed);
+        if v != cur && (0..=3).contains(&v) {
+            IN_GAME_START_POS.store(v, Ordering::Relaxed);
+            changed = true;
+        }
+    }
+
     let sr_sc = SR_ITEM_SCALE.load(Ordering::Relaxed);
     if sr_sc != 0 && IsBadReadPtr((sr_sc + 0x28) as *const c_void, 4) == 0 {
         let v = *((sr_sc + 0x28) as *const i32);
@@ -483,30 +512,26 @@ unsafe fn sync_menu_spinner_values() {
     }
 }
 
-unsafe fn sync_track_minimap_dots(want_rev: bool) {
-    let Some(ti_u32) = safe_read_u32(VA_TRACK_INFO_PTR) else { return };
-    if ti_u32 < 0x10000 {
+unsafe fn sync_race_minimap_dots(race: usize, want_rev: bool) {
+    if !want_rev || race < 0x10000 {
         return;
     }
-    let ti = ti_u32 as usize;
-    let Some(num_cp_u32) = safe_read_u32(ti + 0x990) else { return };
+    if LAST_DOTS_FLIPPED_RACE.load(Ordering::Relaxed) == race {
+        return;
+    }
+    let Some(cp_mgr) = safe_read_u32(race + 0x6FC) else { return };
+    if cp_mgr < 0x10000 {
+        return;
+    }
+    let Some(num_cp_u32) = safe_read_u32(cp_mgr as usize + 0x1C) else { return };
     let num_cp = num_cp_u32 as usize;
     if !(3..=32).contains(&num_cp) {
         return;
     }
-    let map = TRACK_DOTS_STATE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = match map.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    let cur_rev = *guard.get(&ti).unwrap_or(&false);
-    if cur_rev == want_rev {
-        return;
-    }
-    // Reverse dots[1..num_cp-1] for all 3 minimap sizes (S @ +0x994, M @ +0xA94, L @ +0xB94)
+    // Reverse red minimap checkpoint dots[1..num_cp-1] for all 3 minimap sizes (S @ +0x994, M @ +0xA94, L @ +0xB94)
     let n_dots = num_cp - 1;
     for s in 0..3usize {
-        let base = ti + 0x994 + s * 0x100;
+        let base = race + 0x994 + s * 0x100;
         if IsBadReadPtr(base as *const c_void, num_cp * 8) != 0 {
             continue;
         }
@@ -520,8 +545,11 @@ unsafe fn sync_track_minimap_dots(want_rev: bool) {
             *ptr.add(b) = va;
         }
     }
-    guard.insert(ti, want_rev);
-    log_debug(&format!("[BSR Mod] Synced minimap red dots for TrackInfo=0x{:08X} (num_cp={}, reversed={})", ti, num_cp, want_rev));
+    LAST_DOTS_FLIPPED_RACE.store(race, Ordering::Relaxed);
+    log_debug(&format!(
+        "[BSR Mod] Reversed minimap red dots for Race=0x{:08X} (num_cp={})",
+        race, num_cp
+    ));
 }
 
 type CreateFileAFn = unsafe extern "system" fn(
@@ -541,12 +569,11 @@ unsafe extern "system" fn hook_create_file_a(
     if !lp_file_name.is_null() {
         if let Ok(path_str) = CStr::from_ptr(lp_file_name).to_str() {
             let low = path_str.to_ascii_lowercase();
-            // 1. Track meta file (*_meta.fso) -> redirect to *_meta_rev.fso if REVERSE enabled + flip minimap dots!
+            // 1. Track meta file (*_meta.fso) -> redirect to *_meta_rev.fso if REVERSE enabled
             if low.ends_with("_meta.fso") && !low.ends_with("_meta_rev.fso") {
                 ensure_ini_loaded();
                 sync_menu_spinner_values();
                 let want_rev = IN_GAME_REVERSE.load(Ordering::Relaxed) != 0;
-                sync_track_minimap_dots(want_rev);
                 if want_rev {
                     let rev_path = format!("{}_meta_rev.fso", &path_str[..path_str.len() - 9]);
                     if let Ok(c_rev) = CString::new(rev_path.as_str()) {
@@ -624,6 +651,12 @@ unsafe fn init_static_option_tables() {
         OPT_AI_3.as_ptr() as *const c_char,
         OPT_AI_4.as_ptr() as *const c_char,
     ];
+    OPTS_START_POS = [
+        OPT_SP_0.as_ptr() as *const c_char,
+        OPT_SP_1.as_ptr() as *const c_char,
+        OPT_SP_2.as_ptr() as *const c_char,
+        OPT_SP_3.as_ptr() as *const c_char,
+    ];
     OPTS_UI_SCALE = [
         OPT_SC_0.as_ptr() as *const c_char,
         OPT_SC_1.as_ptr() as *const c_char,
@@ -633,7 +666,8 @@ unsafe fn init_static_option_tables() {
     ];
 }
 
-unsafe extern "fastcall" fn hook_sr_spacer(
+// Single Race: insert DIRECTION right below TRACK (before RACE LENGTH)
+unsafe extern "fastcall" fn hook_sr_after_track(
     menu: usize,
     _edx: usize,
     id: u32,
@@ -645,25 +679,62 @@ unsafe extern "fastcall" fn hook_sr_spacer(
     ensure_ini_loaded();
     init_static_option_tables();
     let rev = IN_GAME_REVERSE.load(Ordering::Relaxed);
-    let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed);
-    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
-
     let it_rev = add_spinner_row(menu, 200, LBL_DIRECTION, HLP_DIRECTION, ptr::addr_of!(OPTS_DIRECTION) as *const *const c_char, 2, rev);
-    let it_ai = add_spinner_row(menu, 201, LBL_AI_SKILL, HLP_AI_SKILL, ptr::addr_of!(OPTS_AI_SKILL) as *const *const c_char, 5, ai);
-    let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
     SR_ITEM_REVERSE.store(it_rev, Ordering::Relaxed);
+
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+// Single Race: insert AI SKILL + START POS right below OPPONENTS (before WEATHER)
+unsafe extern "fastcall" fn hook_sr_after_opp(
+    menu: usize,
+    _edx: usize,
+    id: u32,
+    label: *const c_char,
+    flags: u32,
+    item_type: u32,
+    help: *const c_char,
+) -> u8 {
+    ensure_ini_loaded();
+    init_static_option_tables();
+    let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed);
+    let sp = IN_GAME_START_POS.load(Ordering::Relaxed);
+    let it_ai = add_spinner_row(menu, 201, LBL_AI_SKILL, HLP_AI_SKILL, ptr::addr_of!(OPTS_AI_SKILL) as *const *const c_char, 5, ai);
+    let it_sp = add_spinner_row(menu, 203, LBL_START_POS, HLP_START_POS, ptr::addr_of!(OPTS_START_POS) as *const *const c_char, 4, sp);
     SR_ITEM_AI.store(it_ai, Ordering::Relaxed);
+    SR_ITEM_START_POS.store(it_sp, Ordering::Relaxed);
+
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+// Single Race: insert UI SCALE right below WEATHER (before spacer + BACK)
+unsafe extern "fastcall" fn hook_sr_spacer(
+    menu: usize,
+    _edx: usize,
+    id: u32,
+    label: *const c_char,
+    flags: u32,
+    item_type: u32,
+    help: *const c_char,
+) -> u8 {
+    ensure_ini_loaded();
+    init_static_option_tables();
+    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
+    let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
     SR_ITEM_SCALE.store(it_sc, Ordering::Relaxed);
     log_debug(&format!(
-        "[BSR Mod] Injected native Single Race options: DIRECTION(0x{:X}), AI SKILL(0x{:X}), UI SCALE(0x{:X})",
-        it_rev, it_ai, it_sc
+        "[BSR Mod] Injected categorized Single Race menu: DIRECTION, AI SKILL, START POS, UI SCALE (0x{:X})",
+        it_sc
     ));
 
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     add_fn(menu, 0, id, label, flags, item_type, help)
 }
 
-unsafe extern "fastcall" fn hook_tt_spacer(
+// Time Trial: insert DIRECTION right below TRACK
+unsafe extern "fastcall" fn hook_tt_after_track(
     menu: usize,
     _edx: usize,
     id: u32,
@@ -680,6 +751,71 @@ unsafe extern "fastcall" fn hook_tt_spacer(
 
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+// --- Starting Grid Position Selector (BACK / MIDDLE / FRONT / RANDOM, auto-clamped to actual car count!) ---
+
+type RaceAddCarFn = unsafe extern "fastcall" fn(usize, usize, usize, usize) -> u8;
+
+unsafe extern "fastcall" fn hook_qr_queue_ai(
+    race: usize,
+    _edx: usize,
+    player: usize,
+    mode: usize,
+) -> u8 {
+    let q_lock = SPAWN_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(32)));
+    if let Ok(mut q) = q_lock.lock() {
+        // Clear any leftover entries from a previous race object
+        if q.first().map(|e| e.0 != race).unwrap_or(false) {
+            q.clear();
+        }
+        q.push((race, player, mode));
+    }
+    1
+}
+
+unsafe extern "fastcall" fn hook_qr_flush_player(
+    race: usize,
+    _edx: usize,
+    player: usize,
+    mode: usize,
+) -> u8 {
+    ensure_ini_loaded();
+    sync_menu_spinner_values();
+
+    let mut entries: Vec<(usize, usize, usize)> = Vec::new();
+    let q_lock = SPAWN_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(32)));
+    if let Ok(mut q) = q_lock.lock() {
+        entries.extend(q.drain(..).filter(|e| e.0 == race));
+    }
+
+    let total = entries.len() + 1;
+    let sp_mode = IN_GAME_START_POS.load(Ordering::Relaxed).clamp(0, 3);
+    let target = match sp_mode {
+        1 => (total - 1) / 2,                        // MIDDLE (exact center of actual field!)
+        2 => 0,                                      // FRONT (Pole Position P1!)
+        3 => (GetTickCount() as usize) % total,      // RANDOM (always within 0..total-1!)
+        _ => total - 1,                              // BACK (OEM last slot)
+    };
+    entries.insert(target, (race, player, mode));
+
+    let label = ["BACK", "MIDDLE", "FRONT", "RANDOM"][sp_mode as usize];
+    log_debug(&format!(
+        "[BSR Mod] QuickRace Grid: total={} cars, Player1 placed at P{} ({})",
+        total,
+        target + 1,
+        label
+    ));
+
+    let add_car: RaceAddCarFn = std::mem::transmute(VA_RACE_ADD_CAR);
+    let mut last_ret = 1u8;
+    for (r, p, m) in entries {
+        last_ret = add_car(r, 0, p, m);
+    }
+
+    let want_rev = IN_GAME_REVERSE.load(Ordering::Relaxed) != 0;
+    sync_race_minimap_dots(race, want_rev);
+    last_ret
 }
 
 // --- Native GPU UI / HUD Scaling Hooks (virtual 2D canvas + hardware D3D scaling) ---
@@ -851,13 +987,22 @@ unsafe extern "fastcall" fn hook_d3d_draw_4c(
     let n = count as usize;
     let mut nxs = Vec::with_capacity(n);
     let mut nys = Vec::with_capacity(n);
+    let mut u2s = Vec::with_capacity(n);
+    let mut v2s = Vec::with_capacity(n);
     let mut dws = Vec::with_capacity(n);
     let mut dhs = Vec::with_capacity(n);
     for i in 0..n {
-        let (sx0, dw) = scale_span(*xs.add(i), *src_w.add(i), s);
-        let (sy0, dh) = scale_span(*ys.add(i), *src_h.add(i), s);
+        let sx = *src_x.add(i);
+        let sy = *src_y.add(i);
+        let sw = *src_w.add(i);
+        let sh = *src_h.add(i);
+        let (sx0, dw) = scale_span(*xs.add(i), sw, s);
+        let (sy0, dh) = scale_span(*ys.add(i), sh, s);
         nxs.push(sx0);
         nys.push(sy0);
+        // CRITICAL: D3D vtable +0x50 (flag=1) expects (u2, v2) = (src_x + |src_w|, src_y + |src_h|), NOT (src_w, src_h)!
+        u2s.push(sx + sw.abs());
+        v2s.push(sy + sh.abs());
         dws.push(dw);
         dhs.push(dh);
     }
@@ -865,7 +1010,7 @@ unsafe extern "fastcall" fn hook_d3d_draw_4c(
     orig50(
         this, 0, tex, count,
         nxs.as_ptr(), nys.as_ptr(),
-        src_x, src_y, src_w, src_h,
+        src_x, src_y, u2s.as_ptr(), v2s.as_ptr(),
         dws.as_ptr(), dhs.as_ptr(),
     );
 }
@@ -966,9 +1111,16 @@ unsafe fn install_early_hooks() {
     let orig_cf = patch_ptr(VA_IAT_CREATE_FILE_A, hook_create_file_a as *const () as usize);
     ORIG_CREATE_FILE_A.store(orig_cf, Ordering::Relaxed);
 
-    // 2. Native menu injection hooks (Single Race + Time Trial)
+    // 2. Native categorized menu injection hooks (Single Race + Time Trial)
+    patch_rel32(VA_SR_AFTER_TRACK, 0xE8, hook_sr_after_track as *const () as usize);
+    patch_rel32(VA_SR_AFTER_OPP, 0xE8, hook_sr_after_opp as *const () as usize);
     patch_rel32(VA_SR_SPACER_CALL, 0xE8, hook_sr_spacer as *const () as usize);
-    patch_rel32(VA_TT_SPACER_CALL, 0xE8, hook_tt_spacer as *const () as usize);
+    patch_rel32(VA_TT_AFTER_TRACK, 0xE8, hook_tt_after_track as *const () as usize);
+
+    // 2b. Quick Race Starting Grid Position hooks (BACK / MIDDLE / FRONT / RANDOM)
+    patch_rel32(VA_QR_ADD_AI_1, 0xE8, hook_qr_queue_ai as *const () as usize);
+    patch_rel32(VA_QR_ADD_AI_2, 0xE8, hook_qr_queue_ai as *const () as usize);
+    patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
 
     // 3. UI / HUD scaling hooks (GetScreenSize + Menu::CalcWindowPos + D3D 2D vtable)
     patch_rel32(VA_GET_SCREEN_SIZE, 0xE9, hook_get_screen_size as *const () as usize);
@@ -1167,6 +1319,10 @@ unsafe fn maybe_log_race_diagnostics() {
     let sig = r ^ ((num_cars as usize) << 16) ^ ((num_gridpos as usize) << 24);
     if LAST_RACE_SIG.swap(sig, Ordering::Relaxed) == sig {
         return;
+    }
+    // Also ensure minimap red dots are reversed in Time Trial / non-QuickRace modes!
+    if IN_GAME_REVERSE.load(Ordering::Relaxed) != 0 {
+        sync_race_minimap_dots(r, true);
     }
 
     let coll_bodies = safe_read_u32(r + 0x664)
@@ -1961,12 +2117,12 @@ fn start_minimap_arrow_thread() {
                     }
                     if !logged_active && n_cars > 0 {
                         let c0 = cars_buf[0];
-                        let wx0 = c0.0;
-                        let wy0 = client_h as f32 - c0.1;
+                        let wx0 = c0.0 * ui_s;
+                        let wy0 = client_h as f32 - c0.1 * ui_s;
                         let err = if ulw_ret == 0 { GetLastError() } else { 0 };
                         log_debug(&format!(
-                            "[MinimapHD] ACTIVE: seq={} cars={} pt=({},{}) rc=({}x{}) car0_win=({:.1},{:.1},ang={:.2},role=0x{:X}) ulw={} err={}",
-                            seq, n_cars, pt_dst.x, pt_dst.y,
+                            "[MinimapHD] ACTIVE: seq={} cars={} scale={:.2} pt=({},{}) rc=({}x{}) car0_win=({:.1},{:.1},ang={:.2},role=0x{:X}) ulw={} err={}",
+                            seq, n_cars, ui_s, pt_dst.x, pt_dst.y,
                             client_w, client_h,
                             wx0, wy0, -c0.2, c0.3, ulw_ret, err
                         ));

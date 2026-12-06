@@ -52,7 +52,7 @@ class AIDifficultyConfig:
 PRESETS: dict[str, tuple[str, AIDifficultyConfig]] = {
     "easy": (
         "Łatwy (Relaks)",
-        AIDifficultyConfig(throttle_floor=0.72, corner_scale=0.86, brake_dist_mul=1.18, disable_rubberband=False, traffic_aggression=0.0),
+        AIDifficultyConfig(throttle_floor=0.58, corner_scale=0.74, brake_dist_mul=1.35, disable_rubberband=False, traffic_aggression=0.0),
     ),
     "normal": (
         "Normalny (Oryginał OEM)",
@@ -60,15 +60,15 @@ PRESETS: dict[str, tuple[str, AIDifficultyConfig]] = {
     ),
     "hard": (
         "Trudny (Wyzwanie)",
-        AIDifficultyConfig(throttle_floor=0.95, corner_scale=1.08, brake_dist_mul=0.88, disable_rubberband=True, traffic_aggression=0.55),
+        AIDifficultyConfig(throttle_floor=0.96, corner_scale=1.10, brake_dist_mul=0.86, disable_rubberband=True, traffic_aggression=0.55),
     ),
     "expert": (
         "Ekspert (PRO AI)",
-        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.14, brake_dist_mul=0.80, disable_rubberband=True, traffic_aggression=0.80),
+        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.18, brake_dist_mul=0.74, disable_rubberband=True, traffic_aggression=0.80),
     ),
     "nightmare": (
         "Koszmar (F1 Alien)",
-        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.22, brake_dist_mul=0.70, disable_rubberband=True, traffic_aggression=0.95),
+        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.28, brake_dist_mul=0.62, disable_rubberband=True, traffic_aggression=0.95),
     ),
 }
 
