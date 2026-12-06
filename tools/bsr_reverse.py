@@ -207,7 +207,7 @@ def expand_gridpos_to_32(meta_path: Path) -> int:
         new_id = n_old + k
         gnum = start_num + k
         nd = bytearray(tmpl_node)
-        for j in range(name_rel, name_rel + 24):
+        for j in range(name_rel, name_rel + 20):
             nd[j] = 0
         nm_bytes = f"{prefix}{gnum:02d}".encode("ascii")
         nd[name_rel:name_rel + len(nm_bytes)] = nm_bytes
