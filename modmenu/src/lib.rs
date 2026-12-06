@@ -352,7 +352,17 @@ const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
 const VA_QR_ADD_AI_1: usize = 0x0043_9F5F;
 const VA_QR_ADD_AI_2: usize = 0x0043_9FB4;
 const VA_QR_ADD_PLAYER: usize = 0x0043_9FD3;
-const VA_GET_SCREEN_SIZE: usize = 0x0047_4770;
+const VA_HUD_ANCHOR_5: usize = 0x0045_7870;
+const VA_HUD_ANCHOR_4: usize = 0x0045_7940;
+const VA_CALLS_HUD_ANCHOR_5: [usize; 11] = [
+    0x0045_90D9, 0x0045_91D8, 0x0045_93C6, 0x0045_9444, 0x0045_94B7,
+    0x0045_9534, 0x0045_96E7, 0x0045_9C9A, 0x0045_9D9A, 0x0045_A253, 0x0045_A2DB,
+];
+const VA_CALLS_HUD_ANCHOR_4: [usize; 13] = [
+    0x0045_8C2D, 0x0045_8CA8, 0x0045_8D03, 0x0045_8D4E, 0x0045_8D9F,
+    0x0045_8DF0, 0x0045_8E43, 0x0045_8E87, 0x0045_8ECB, 0x0045_8F15,
+    0x0045_8F5F, 0x0045_9797, 0x0045_9925,
+];
 const VA_D3D_VTABLE: usize = 0x004C_EEF0;
 
 const UI_SCALES: [f32; 5] = [1.00, 1.25, 1.50, 1.75, 2.00];
@@ -820,31 +830,56 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
 
 // --- Native GPU UI / HUD Scaling Hooks (virtual 2D canvas + hardware D3D scaling) ---
 
-unsafe extern "fastcall" fn hook_get_screen_size(
+type HudAnchor5Fn = unsafe extern "fastcall" fn(usize, usize, usize, i32, i32, *mut i32, *mut i32);
+type HudAnchor4Fn = unsafe extern "fastcall" fn(usize, usize, usize, usize, *mut i32, *mut i32);
+
+unsafe fn with_scaled_hud_viewport<F: FnOnce()>(hud: usize, s: f32, f: F) {
+    let mut vp: usize = 0;
+    let mut sv = [0i32; 4];
+    if s > 1.01 {
+        if let Some(p) = safe_read_u32(hud + 0x04) {
+            if p >= 0x10000 {
+                vp = p as usize;
+                for i in 0..4 {
+                    sv[i] = *((vp + 0x14 + i * 4) as *const i32);
+                    *((vp + 0x14 + i * 4) as *mut i32) = ((sv[i] as f32) / s).round() as i32;
+                }
+            }
+        }
+    }
+    f();
+    if vp != 0 {
+        for i in 0..4 {
+            *((vp + 0x14 + i * 4) as *mut i32) = sv[i];
+        }
+    }
+}
+
+unsafe extern "fastcall" fn hook_hud_anchor_5(
     this: usize,
     _edx: usize,
-    out_w: *mut i32,
-    out_h: *mut i32,
+    rect: usize,
+    w: i32,
+    h: i32,
+    out_x: *mut i32,
+    out_y: *mut i32,
 ) {
-    let p0 = *(this as *const usize);
-    let (w, h) = if p0 != 0 {
-        (*((p0 + 4) as *const i32), *((p0 + 8) as *const i32))
-    } else {
-        let p4 = *((this + 4) as *const usize);
-        if p4 != 0 {
-            (*((p4 + 0x2C) as *const i32), *((p4 + 0x30) as *const i32))
-        } else {
-            return;
-        }
-    };
+    let orig: HudAnchor5Fn = std::mem::transmute(VA_HUD_ANCHOR_5);
     let s = current_ui_scale();
-    if s > 1.01 {
-        *out_w = ((w as f32) / s).round() as i32;
-        *out_h = ((h as f32) / s).round() as i32;
-    } else {
-        *out_w = w;
-        *out_h = h;
-    }
+    with_scaled_hud_viewport(this, s, || orig(this, 0, rect, w, h, out_x, out_y));
+}
+
+unsafe extern "fastcall" fn hook_hud_anchor_4(
+    this: usize,
+    _edx: usize,
+    rect: usize,
+    sprite: usize,
+    out_x: *mut i32,
+    out_y: *mut i32,
+) {
+    let orig: HudAnchor4Fn = std::mem::transmute(VA_HUD_ANCHOR_4);
+    let s = current_ui_scale();
+    with_scaled_hud_viewport(this, s, || orig(this, 0, rect, sprite, out_x, out_y));
 }
 
 type MenuCalcPosFn = unsafe extern "fastcall" fn(usize, usize, *mut i32, *mut i32);
@@ -1104,7 +1139,7 @@ unsafe fn install_early_hooks() {
         return;
     }
     // Verify we are inside Big Scale Racing.exe (check expected opcodes before patching!)
-    if *(VA_SR_SPACER_CALL as *const u8) != 0xE8 || *(VA_GET_SCREEN_SIZE as *const u8) != 0x8B {
+    if *(VA_SR_SPACER_CALL as *const u8) != 0xE8 || *(VA_HUD_ANCHOR_4 as *const u8) != 0x83 {
         return;
     }
     // 1. IAT CreateFileA hook (Reverse track + AI presets redirector)
@@ -1122,8 +1157,13 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_AI_2, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
 
-    // 3. UI / HUD scaling hooks (GetScreenSize + Menu::CalcWindowPos + D3D 2D vtable)
-    patch_rel32(VA_GET_SCREEN_SIZE, 0xE9, hook_get_screen_size as *const () as usize);
+    // 3. UI / HUD scaling hooks (HUD anchors 0x457870/0x457940 + Menu::CalcWindowPos + D3D 2D vtable)
+    for &site in &VA_CALLS_HUD_ANCHOR_5 {
+        patch_rel32(site, 0xE8, hook_hud_anchor_5 as *const () as usize);
+    }
+    for &site in &VA_CALLS_HUD_ANCHOR_4 {
+        patch_rel32(site, 0xE8, hook_hud_anchor_4 as *const () as usize);
+    }
     patch_rel32(VA_CALL_MENU_POS_1, 0xE8, hook_menu_calc_pos as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_2, 0xE8, hook_menu_calc_pos as *const () as usize);
 
