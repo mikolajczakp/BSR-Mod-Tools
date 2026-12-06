@@ -355,6 +355,8 @@ const VA_QR_ADD_PLAYER: usize = 0x0043_9FD3;
 const VA_HUD_ANCHOR_5: usize = 0x0045_7870;
 const VA_HUD_ANCHOR_4: usize = 0x0045_7940;
 const VA_FONT_DRAW_TEXT: usize = 0x0047_A0C0;
+const VA_FONT_DRAW_SPRITES: usize = 0x0047_AB80;
+const VA_CALL_MINIMAP_SPRITES: usize = 0x0041_B8DA;
 const VA_CALL_COUNTDOWN_TEXT: usize = 0x0045_A1CB;
 const VA_CALLS_HUD_ANCHOR_5: [usize; 11] = [
     0x0045_90D9, 0x0045_91D8, 0x0045_93C6, 0x0045_9444, 0x0045_94B7,
@@ -540,8 +542,12 @@ unsafe fn sync_race_minimap_dots(race: usize, want_rev: bool) {
     if !(3..=32).contains(&num_cp) {
         return;
     }
-    // Reverse red minimap checkpoint dots[1..num_cp-1] for all 3 minimap sizes (S @ +0x994, M @ +0xA94, L @ +0xB94)
-    let n_dots = num_cp - 1;
+    // Reverse red minimap checkpoint dots[1..=num_cp-2] for all 3 minimap sizes (S @ +0x994, M @ +0xA94, L @ +0xB94).
+    // NOTE: num_cp includes the trailing bonus checkpoint (e.g. checkpoint10P), so valid nonzero dots are 1..=num_cp-2!
+    if num_cp < 4 {
+        return;
+    }
+    let n_dots = num_cp - 2;
     for s in 0..3usize {
         let base = race + 0x994 + s * 0x100;
         if IsBadReadPtr(base as *const c_void, num_cp * 8) != 0 {
@@ -559,8 +565,8 @@ unsafe fn sync_race_minimap_dots(race: usize, want_rev: bool) {
     }
     LAST_DOTS_FLIPPED_RACE.store(race, Ordering::Relaxed);
     log_debug(&format!(
-        "[BSR Mod] Reversed minimap red dots for Race=0x{:08X} (num_cp={})",
-        race, num_cp
+        "[BSR Mod] Reversed {} minimap red dots (1..={}) for Race=0x{:08X} (num_cp={})",
+        n_dots, n_dots, race, num_cp
     ));
 }
 
@@ -585,6 +591,8 @@ unsafe extern "system" fn hook_create_file_a(
             if low.ends_with("_meta.fso") && !low.ends_with("_meta_rev.fso") {
                 ensure_ini_loaded();
                 sync_menu_spinner_values();
+                // Always reset flipped-dots guard on every fresh track load (heap allocator may reuse Race* address!)
+                LAST_DOTS_FLIPPED_RACE.store(0, Ordering::Relaxed);
                 let want_rev = IN_GAME_REVERSE.load(Ordering::Relaxed) != 0;
                 if want_rev {
                     let rev_path = format!("{}_meta_rev.fso", &path_str[..path_str.len() - 9]);
@@ -1126,6 +1134,202 @@ unsafe extern "fastcall" fn hook_d3d_draw_50(
     );
 }
 
+// --- Native Direct3D 7 Smooth Vector HD Minimap Arrows (works in BOTH Fullscreen & Windowed!) ---
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct D3dTlVertex {
+    x: f32,
+    y: f32,
+    z: f32,
+    rhw: f32,
+    color: u32,
+}
+
+type FontDrawSpritesFn = unsafe extern "fastcall" fn(usize, usize, usize, *const u8, i32, *const i32, *const i32);
+type D3dSetRenderStateFn = unsafe extern "system" fn(usize, u32, u32) -> i32;
+type D3dGetRenderStateFn = unsafe extern "system" fn(usize, u32, *mut u32) -> i32;
+type D3dDrawPrimitiveFn = unsafe extern "system" fn(usize, u32, u32, *const c_void, u32, u32) -> i32;
+type D3dSetTextureFn = unsafe extern "system" fn(usize, u32, usize) -> i32;
+type D3dSetTssFn = unsafe extern "system" fn(usize, u32, u32, u32) -> i32;
+type D3dGetTssFn = unsafe extern "system" fn(usize, u32, u32, *mut u32) -> i32;
+
+static D3D_ARROWS_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn role_argb_and_radius(role: u32) -> (u32, f32, u8) {
+    match role {
+        0x34 => (0xFF1E_F54C, 9.8, 4), // Player: Bright Green (always drawn on top!)
+        0x52 => (0xFFFA_2838, 9.2, 3), // Leader #1: Bright Red
+        0x48 => (0xFFFF_D619, 8.8, 2), // Car ahead: Bright Gold
+        0x3E => (0xFF38_9EFF, 8.8, 1), // Car behind: Vibrant Blue
+        _    => (0xFFF4_F7FF, 7.6, 0), // Other AI: Crisp White
+    }
+}
+
+fn push_chevron_tris(
+    verts: &mut Vec<D3dTlVertex>,
+    cx: f32,
+    cy: f32,
+    cos_a: f32,
+    sin_a: f32,
+    r: f32,
+    color: u32,
+) {
+    let xf = |lx: f32, ly: f32| -> D3dTlVertex {
+        D3dTlVertex {
+            x: cx + (lx * cos_a - ly * sin_a) * r,
+            y: cy + (lx * sin_a + ly * cos_a) * r,
+            z: 0.0,
+            rhw: 1.0,
+            color,
+        }
+    };
+    // Outer dark outline chevron
+    let otip = xf(1.05, 0.0);
+    let ol = xf(-0.84, 0.80);
+    let or = xf(-0.84, -0.80);
+    let onotch = xf(-0.42, 0.0);
+    let outline = 0xFF0A_0C12;
+    let ot = |mut v: D3dTlVertex| { v.color = outline; v };
+    verts.push(ot(otip)); verts.push(ot(ol)); verts.push(ot(onotch));
+    verts.push(ot(otip)); verts.push(ot(onotch)); verts.push(ot(or));
+
+    // Inner bright colored chevron
+    let itip = xf(0.75, 0.0);
+    let il = xf(-0.62, 0.54);
+    let ir = xf(-0.62, -0.54);
+    let inotch = xf(-0.24, 0.0);
+    verts.push(itip); verts.push(il); verts.push(inotch);
+    verts.push(itip); verts.push(inotch); verts.push(ir);
+}
+
+unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
+    if renderer < 0x10000 {
+        return;
+    }
+    let Some(dev_u32) = safe_read_u32(renderer + 0xF0) else { return };
+    if dev_u32 < 0x10000 {
+        return;
+    }
+    let dev = dev_u32 as usize;
+    let Some(vt_u32) = safe_read_u32(dev) else { return };
+    if vt_u32 < 0x10000 {
+        return;
+    }
+    let vt = vt_u32 as usize;
+
+    let count = safe_read_u32(MM_BSS_PUB_CNT).unwrap_or(0).min(36) as usize;
+    if count == 0 {
+        return;
+    }
+
+    let screen_h = *((renderer + 0x10) as *const i32) as f32;
+    let ui_s = current_ui_scale();
+    let mut cars: [(f32, f32, f32, u32, u8); 36] = [(0.0, 0.0, 0.0, 0, 0); 36];
+    let mut n_cars = 0usize;
+    for i in 0..count {
+        let base = MM_BSS_ITEMS + i * 16;
+        if let (Some(sx), Some(sy), Some(ang), Some(role)) = (
+            safe_read_f32(base),
+            safe_read_f32(base + 4),
+            safe_read_f32(base + 8),
+            safe_read_u32(base + 12),
+        ) {
+            if sx.is_finite() && sy.is_finite() {
+                let (_, _, prio) = role_argb_and_radius(role);
+                cars[n_cars] = (sx, sy, if ang.is_finite() { ang } else { 0.0 }, role, prio);
+                n_cars += 1;
+            }
+        }
+    }
+    if n_cars == 0 {
+        return;
+    }
+    cars[..n_cars].sort_by_key(|c| c.4);
+
+    let mut verts: Vec<D3dTlVertex> = Vec::with_capacity(n_cars * 12);
+    for &(sx, sy, ang, role, _) in &cars[..n_cars] {
+        let (argb, base_r, _) = role_argb_and_radius(role);
+        let cx = sx * ui_s;
+        let cy = screen_h - (sy + 3.0) * ui_s;
+        let win_ang = -ang;
+        let r = base_r * ui_s.powf(0.75);
+        push_chevron_tris(&mut verts, cx, cy, win_ang.cos(), win_ang.sin(), r, argb);
+    }
+
+    let set_rs: D3dSetRenderStateFn = std::mem::transmute(*((vt + 0x50) as *const usize));
+    let get_rs: D3dGetRenderStateFn = std::mem::transmute(*((vt + 0x54) as *const usize));
+    let draw_prim: D3dDrawPrimitiveFn = std::mem::transmute(*((vt + 0x64) as *const usize));
+    let set_tex: D3dSetTextureFn = std::mem::transmute(*((vt + 0x8C) as *const usize));
+    let set_tss: D3dSetTssFn = std::mem::transmute(*((vt + 0x94) as *const usize));
+    let get_tss: D3dGetTssFn = std::mem::transmute(*((vt + 0x90) as *const usize));
+
+    // Save D3D7 states that we temporarily override
+    const RS_LIST: [(u32, u32); 7] = [
+        (7, 0),    // ZENABLE = FALSE
+        (14, 0),   // ZWRITEENABLE = FALSE
+        (15, 0),   // ALPHATESTENABLE = FALSE
+        (22, 1),   // CULLMODE = D3DCULL_NONE
+        (27, 0),   // ALPHABLENDENABLE = FALSE
+        (28, 0),   // FOGENABLE = FALSE
+        (137, 0),  // LIGHTING = FALSE
+    ];
+    let mut saved_rs = [0u32; 7];
+    for (idx, &(st, new_v)) in RS_LIST.iter().enumerate() {
+        get_rs(dev, st, &mut saved_rs[idx]);
+        set_rs(dev, st, new_v);
+    }
+    let mut saved_cop: u32 = 0;
+    let mut saved_ca2: u32 = 0;
+    let mut saved_aop: u32 = 0;
+    get_tss(dev, 0, 1, &mut saved_cop); // D3DTSS_COLOROP
+    get_tss(dev, 0, 3, &mut saved_ca2); // D3DTSS_COLORARG2
+    get_tss(dev, 0, 4, &mut saved_aop); // D3DTSS_ALPHAOP
+    set_tss(dev, 0, 1, 3); // D3DTOP_SELECTARG2
+    set_tss(dev, 0, 3, 0); // D3DTA_DIFFUSE
+    set_tss(dev, 0, 4, 1); // D3DTOP_DISABLE
+    let cached_tex = safe_read_u32(renderer + 0x25C).unwrap_or(0) as usize;
+    set_tex(dev, 0, 0);
+
+    // D3DPT_TRIANGLELIST = 4, D3DFVF_XYZRHW | D3DFVF_DIFFUSE = 0x04 | 0x40 = 0x44
+    let hr = draw_prim(dev, 4, 0x44, verts.as_ptr() as *const c_void, verts.len() as u32, 0);
+
+    // Restore exact D3D7 state so Renderer's internal cache remains 100% consistent
+    set_tex(dev, 0, cached_tex);
+    set_tss(dev, 0, 1, saved_cop);
+    set_tss(dev, 0, 3, saved_ca2);
+    set_tss(dev, 0, 4, saved_aop);
+    for (idx, &(st, _)) in RS_LIST.iter().enumerate() {
+        set_rs(dev, st, saved_rs[idx]);
+    }
+
+    if !D3D_ARROWS_LOGGED.swap(true, Ordering::Relaxed) {
+        let c0 = cars[0];
+        log_debug(&format!(
+            "[MinimapD3D] Rendered {} native D3D7 vector arrows! screen_h={:.0} scale={:.2} car0=({:.1},{:.1}) hr=0x{:08X}",
+            n_cars, screen_h, ui_s, c0.0 * ui_s, screen_h - (c0.1 + 3.0) * ui_s, hr as u32
+        ));
+    }
+}
+
+unsafe extern "fastcall" fn hook_minimap_draw_sprites(
+    font: usize,
+    _edx: usize,
+    renderer: usize,
+    chars: *const u8,
+    count: i32,
+    xs: *const i32,
+    ys: *const i32,
+) {
+    if count > 0 {
+        let orig: FontDrawSpritesFn = std::mem::transmute(VA_FONT_DRAW_SPRITES);
+        orig(font, 0, renderer, chars, count, xs, ys);
+    } else {
+        // Arrows telemetry cave emitted 0 font sprites and published car positions/angles in BSS!
+        draw_d3d_minimap_arrows(renderer);
+    }
+}
+
 unsafe fn patch_rel32(site: usize, opcode: u8, target: usize) {
     let mut old: u32 = 0;
     if VirtualProtect(site as *mut c_void, 5, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
@@ -1193,6 +1397,7 @@ unsafe fn install_early_hooks() {
         patch_rel32(site, 0xE8, hook_hud_anchor_4 as *const () as usize);
     }
     patch_rel32(VA_CALL_COUNTDOWN_TEXT, 0xE8, hook_draw_countdown_text as *const () as usize);
+    patch_rel32(VA_CALL_MINIMAP_SPRITES, 0xE8, hook_minimap_draw_sprites as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_1, 0xE8, hook_menu_calc_pos as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_2, 0xE8, hook_menu_calc_pos as *const () as usize);
 
@@ -1574,11 +1779,11 @@ fn orig() -> &'static OrigFns {
         }
         log_msg("Loaded bamms_orig.dll! Press Insert to open Numpad Mod Menu.");
         SetUnhandledExceptionFilter(Some(bsr_crash_filter));
-        log_debug("=== BSR Diagnostic & Crash Logger v0.8 initialized ===");
+        log_debug("=== BSR Diagnostic & Crash Logger v0.9 initialized ===");
         install_early_hooks();
         ensure_ini_loaded();
         start_overlay_thread();
-        start_minimap_arrow_thread();
+        // HD minimap arrows now render natively inside Direct3D 7 (works in Fullscreen AND Windowed!)
         OrigFns {
             set_earth_data: std::mem::transmute(resolve(h, b"bamms_SetEarthDataFunction\0")),
             get_num_models: std::mem::transmute(resolve(h, b"bamms_GetNumberOfModelDefinitions\0")),
