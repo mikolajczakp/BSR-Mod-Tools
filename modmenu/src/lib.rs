@@ -13,7 +13,7 @@ use std::ffi::{c_char, c_int, c_void};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -67,6 +67,23 @@ struct Msg {
 }
 
 type WndProc = unsafe extern "system" fn(HWnd, u32, WParam, LParam) -> LResult;
+type TopLevelExceptionFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
+
+#[repr(C)]
+struct ExceptionRecord {
+    exception_code: u32,
+    exception_flags: u32,
+    exception_record: *mut ExceptionRecord,
+    exception_address: *mut c_void,
+    number_parameters: u32,
+    exception_information: [usize; 15],
+}
+
+#[repr(C)]
+struct ExceptionPointers {
+    exception_record: *const ExceptionRecord,
+    context_record: *const u8,
+}
 
 #[repr(C)]
 struct WndClassA {
@@ -88,6 +105,8 @@ extern "system" {
     fn GetProcAddress(h_module: HModule, lp_proc_name: *const c_char) -> FarProc;
     fn GetModuleHandleA(lp_module_name: *const c_char) -> HInstance;
     fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
+    fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> i32;
+    fn SetUnhandledExceptionFilter(filter: Option<TopLevelExceptionFilter>) -> *mut c_void;
 }
 
 #[link(name = "user32")]
@@ -233,6 +252,7 @@ struct OrigFns {
 static ORIG: OnceLock<OrigFns> = OnceLock::new();
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
+static LAST_RACE_SIG: AtomicUsize = AtomicUsize::new(0);
 
 const MENU_ITEMS: usize = 10;
 
@@ -322,6 +342,118 @@ fn log_msg(msg: &str) {
         .open("bsr_modmenu.log")
     {
         let _ = writeln!(f, "[BSR ModMenu] {}", msg);
+    }
+}
+
+fn log_debug(msg: &str) {
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("bsr_debug.log")
+    {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+unsafe fn safe_read_u32(addr: usize) -> Option<u32> {
+    if addr < 0x10000 || IsBadReadPtr(addr as *const c_void, 4) != 0 {
+        None
+    } else {
+        Some(*(addr as *const u32))
+    }
+}
+
+unsafe fn safe_read_f32(addr: usize) -> Option<f32> {
+    if addr < 0x10000 || IsBadReadPtr(addr as *const c_void, 4) != 0 {
+        None
+    } else {
+        Some(*(addr as *const f32))
+    }
+}
+
+unsafe extern "system" fn bsr_crash_filter(ep: *const ExceptionPointers) -> i32 {
+    if !ep.is_null() && IsBadReadPtr(ep as *const c_void, std::mem::size_of::<ExceptionPointers>()) == 0 {
+        let er = (*ep).exception_record;
+        let ctx = (*ep).context_record;
+        if !er.is_null() && IsBadReadPtr(er as *const c_void, std::mem::size_of::<ExceptionRecord>()) == 0 {
+            log_debug("==========================================================");
+            log_debug(&format!(
+                "[CRASH DETECTED] Code=0x{:08X}  Address=0x{:08X} (offset +0x{:06X})",
+                (*er).exception_code,
+                (*er).exception_address as usize,
+                ((*er).exception_address as usize).wrapping_sub(0x00400000)
+            ));
+        }
+        if !ctx.is_null() && IsBadReadPtr(ctx as *const c_void, 0xCC) == 0 {
+            let r = |off: usize| *(ctx.add(off) as *const u32);
+            log_debug(&format!(
+                "  EIP=0x{:08X} ESP=0x{:08X} EBP=0x{:08X} EAX=0x{:08X}",
+                r(0xB8), r(0xC4), r(0xB4), r(0xB0)
+            ));
+            log_debug(&format!(
+                "  EBX=0x{:08X} ECX=0x{:08X} EDX=0x{:08X} ESI=0x{:08X} EDI=0x{:08X}",
+                r(0xA4), r(0xAC), r(0xA8), r(0xA0), r(0x9C)
+            ));
+            let esp = r(0xC4) as usize;
+            if IsBadReadPtr(esp as *const c_void, 32) == 0 {
+                let st = std::slice::from_raw_parts(esp as *const u32, 8);
+                log_debug(&format!(
+                    "  Stack[0..8]: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+                    st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]
+                ));
+            }
+        }
+        log_debug("==========================================================");
+    }
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+unsafe fn maybe_log_race_diagnostics() {
+    let Some(app) = safe_read_u32(0x004E827C) else { return };
+    let Some(session) = safe_read_u32(app as usize + 0x2DDD4) else { return };
+    let Some(race) = safe_read_u32(session as usize + 0x114) else { return };
+    if race == 0 {
+        return;
+    }
+    let r = race as usize;
+    let Some(num_gridpos) = safe_read_u32(r + 0x920) else { return };
+    let Some(num_pitpos) = safe_read_u32(r + 0x924) else { return };
+    let Some(num_cars) = safe_read_u32(r + 0x930) else { return };
+    if num_cars == 0 {
+        return;
+    }
+
+    let sig = r ^ ((num_cars as usize) << 16) ^ ((num_gridpos as usize) << 24);
+    if LAST_RACE_SIG.swap(sig, Ordering::Relaxed) == sig {
+        return;
+    }
+
+    let coll_bodies = safe_read_u32(r + 0x664)
+        .and_then(|cw| safe_read_u32(cw as usize + 0x08))
+        .unwrap_or(0);
+
+    log_debug("----------------------------------------------------------");
+    log_debug(&format!(
+        "[RACE START] Race=0x{:08X} | cars={} | gridpos={} | pitpos={} | coll_bodies={}",
+        r, num_cars, num_gridpos, num_pitpos, coll_bodies
+    ));
+    if num_cars > num_gridpos {
+        log_debug(&format!(
+            "  [UWAGA!] Liczba aut ({}) > liczba pol gridpos ({})! Auta {}..{} spadna poza tor (x=idx*5, y=0)!",
+            num_cars, num_gridpos, num_gridpos + 1, num_cars
+        ));
+    } else {
+        log_debug("  [OK] Wszystkie auta maja przypisane prawidlowe pola startowe na torze.");
+    }
+
+    let show_n = num_gridpos.min(32) as usize;
+    for i in 0..show_n {
+        let base = r + 0xEBC + i * 12;
+        if let (Some(x), Some(y), Some(z)) = (safe_read_f32(base), safe_read_f32(base + 4), safe_read_f32(base + 8)) {
+            if i < 4 || i + 2 >= show_n || i == 23 || i == 24 {
+                log_debug(&format!("  gridpos[{:02}] = ({:7.2}, {:7.2}, {:6.2})", i + 1, x, y, z));
+            }
+        }
     }
 }
 
@@ -475,6 +607,8 @@ fn orig() -> &'static OrigFns {
             panic!("bamms_orig.dll not found");
         }
         log_msg("Loaded bamms_orig.dll! Press Insert to open Numpad Mod Menu.");
+        SetUnhandledExceptionFilter(Some(bsr_crash_filter));
+        log_debug("=== BSR Diagnostic & Crash Logger v0.5 initialized ===");
         start_overlay_thread();
         OrigFns {
             set_earth_data: std::mem::transmute(resolve(h, b"bamms_SetEarthDataFunction\0")),
@@ -799,6 +933,7 @@ pub unsafe extern "C" fn bamms_CallModel(
     a7: usize,
 ) -> c_int {
     if model_id == 2 {
+        maybe_log_race_diagnostics();
         apply_live_mods(model_data);
     }
     (orig().call_model)(model_id, a2, a3, a4, a5, model_data, a7)

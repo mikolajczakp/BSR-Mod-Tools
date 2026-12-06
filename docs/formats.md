@@ -49,3 +49,11 @@ Key offsets in `bamms_*_high.bin`:
 - **`0x37074`**: Race length `"20 MINS"` duration in minutes (`uint32`, default `20`)
 - **`0x5948A` & `0x594CD`**: References to HUD position string pointer table (`0x004DE4D8`, originally only 12 entries `"1"`..`"12"`, causing `0xc0000005` crash at `0x0047AACB` on 13+ cars). Relocated to `.rdata` cave at `0x004D4C00` (`0xD4C00`) with 33 entries (`""`, `"1"`..`"32"`).
 - **`bamms.dll` `0x91D80`**: Fortran `sqrt` domain-error branch (`DB 2D 80 DE 10 10` → `D9 EE 5A C3 90 90`, returning `0.0` instead of crashing with `run-time error M6201: MATH - sqrt: DOMAIN error`).
+- **`Big Scale Racing.exe` `0x82F59` & `0x83109` (`CollisionWorld::Step` at `0x482B68`)**: Original stack arrays `int pair_a[20]` (`[ebp-0x160]`) and `int pair_b[20]` (`[ebp-0x50]`) had no bounds check on `pair_count` (`[ebp-0x68]`), overflowing into `Body* overlapping_bodies[20]` (`[ebp-0x110]`) and crashing at `0x0048431A` whenever >= 20 car pairs overlapped in broadphase. Relocated to `.data` BSS (`0x00526920` / `0x00526B20`) with `pair_count < 127` guard.
+- **Engine Car / Collision Capacities**:
+  - `GameApp::players[32]` (`Player1` + `Player2` + up to `30` AI = 32 slots).
+  - `Race::gridpos[32]` (`[race+0xEBC]`, count at `[race+0x920]`): if `num_gridpos <= car_idx` (`0x453AB1`), cars fall back to off-track `(car_idx * 5.0, 0.0, ground_z)`.
+  - `CollisionWorld::AddBody` (`0x482A73`): `[this+0x08]` capped at `40` (`0x28`) rigid bodies.
+- **`FSO_Database` (`*_meta.fso`) Splines & Segments**:
+  - `m_meta_gridposXX` / `m_meta_checkpointXX`: 6-vertex segments `[A, A, 1/3, B, 2/3, B]`.
+  - `m_meta_aiiXX`, `m_meta_aislXX`, `m_meta_aisrXX`: Vesc/3dsMax cubic Bezier triplets `[Anchor, HandleIn, HandleOut]` (`nv % 3 == 0`); reversing requires reversing triplet order AND swapping `(HandleIn, HandleOut)`.

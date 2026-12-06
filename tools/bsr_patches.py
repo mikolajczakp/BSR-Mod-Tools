@@ -19,6 +19,26 @@ OFF_HUD_CAVE_STRS   = 0xD4C90   # Strings "1".."32"
 VA_HUD_CAVE_TABLE   = IMAGE_BASE + OFF_HUD_CAVE_TABLE
 VA_EMPTY_STRING     = 0x004E739C
 
+# CollisionWorld::Step (0x482B68) stack-buffer overflow fix:
+# Original code kept `int pair_a[20]` ([ebp-0x160]) and `int pair_b[20]` ([ebp-0x50])
+# with NO bounds check on `pair_count` ([ebp-0x68]), overflowing into `overlapping_bodies[0]`
+# ([ebp-0x110]) and crashing at 0x0048431A whenever >= 20 car pairs came near each other!
+OFF_DATA_VSZ        = 0x00250   # PE .data VirtualSize (0x51918 -> 0x51FA0, ends < 0x527000)
+OFF_COLL_READ       = 0x82F59   # 25 bytes: reads pair_a[k] and pair_b[k]
+OFF_COLL_WRITE      = 0x83109   # 38 bytes: bounds-checks pair_count < 127 & writes BSS arrays
+COLL_READ_ORIG      = bytes.fromhex("8b 84 95 a0 fe ff ff 3b 85 90 fe ff ff 75 18 8b 8d 80 fe ff ff 8b 54 8d b0")
+COLL_READ_PATCH     = bytes.fromhex("8b 04 95 20 69 52 00 3b 85 90 fe ff ff 75 18 8b 14 95 20 6b 52 00 90 90 90")
+COLL_WRITE_ORIG     = bytes.fromhex(
+    "8b 4d 98 8b 95 9c fe ff ff 89 94 8d a0 fe ff ff "
+    "8b 45 98 8b 8d 90 fe ff ff 89 4c 85 b0 8b 55 98 83 c2 01 89 55 98"
+)
+COLL_WRITE_PATCH    = bytes.fromhex(
+    "8b 4d 98 83 f9 7f 73 1d "
+    "8b 95 9c fe ff ff 89 14 8d 20 69 52 00 "
+    "8b 95 90 fe ff ff 89 14 8d 20 6b 52 00 "
+    "ff 45 98 90"
+)
+
 # bamms.dll offsets
 OFF_BAMMS_SQRT_ERR  = 0x91D80   # Original: DB 2D 80 DE 10 10 (fld NaN -> Fortran M6201 crash)
 BAMMS_SQRT_ORIG     = bytes([0xDB, 0x2D, 0x80, 0xDE, 0x10, 0x10])
@@ -36,6 +56,7 @@ class PatchStatus:
     default_max_opp: int
     morecars_max_opp: int
     hud_32_cars: bool
+    collision_guard: bool
     endurance_minutes: int
     bamms_sqrt_guard: bool
 
@@ -49,10 +70,15 @@ def read_status(game_root: Path) -> PatchStatus:
         len(dll) >= OFF_BAMMS_SQRT_ERR + 6
         and dll[OFF_BAMMS_SQRT_ERR:OFF_BAMMS_SQRT_ERR + 6] == BAMMS_SQRT_PATCH
     )
+    coll_ok = (
+        exe[OFF_COLL_READ:OFF_COLL_READ + len(COLL_READ_PATCH)] == COLL_READ_PATCH
+        and exe[OFF_COLL_WRITE:OFF_COLL_WRITE + len(COLL_WRITE_PATCH)] == COLL_WRITE_PATCH
+    )
     return PatchStatus(
         default_max_opp=exe[OFF_DEFAULT_MAX_OPP],
         morecars_max_opp=exe[OFF_MORECARS_OPP],
         hud_32_cars=(ref1 == VA_HUD_CAVE_TABLE),
+        collision_guard=coll_ok,
         endurance_minutes=mins,
         bamms_sqrt_guard=sqrt_ok,
     )
@@ -83,6 +109,16 @@ def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: in
 
     struct.pack_into("<I", buf, OFF_HUD_POS_REF1, VA_HUD_CAVE_TABLE)
     struct.pack_into("<I", buf, OFF_HUD_POS_REF2, VA_HUD_CAVE_TABLE)
+
+    # Fix CollisionWorld::Step 20-pair stack overflow crash (0x0048431A)
+    cur_r = bytes(buf[OFF_COLL_READ:OFF_COLL_READ + len(COLL_READ_ORIG)])
+    cur_w = bytes(buf[OFF_COLL_WRITE:OFF_COLL_WRITE + len(COLL_WRITE_ORIG)])
+    if cur_r not in (COLL_READ_ORIG, COLL_READ_PATCH) or cur_w not in (COLL_WRITE_ORIG, COLL_WRITE_PATCH):
+        raise ValueError("Nieoczekiwane bajty w CollisionWorld::Step (Big Scale Racing.exe)")
+    if struct.unpack_from("<I", buf, OFF_DATA_VSZ)[0] < 0x51FA0:
+        struct.pack_into("<I", buf, OFF_DATA_VSZ, 0x51FA0)
+    buf[OFF_COLL_READ:OFF_COLL_READ + len(COLL_READ_PATCH)] = COLL_READ_PATCH
+    buf[OFF_COLL_WRITE:OFF_COLL_WRITE + len(COLL_WRITE_PATCH)] = COLL_WRITE_PATCH
 
     exe_path.write_bytes(buf)
 

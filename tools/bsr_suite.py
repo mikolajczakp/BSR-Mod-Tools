@@ -19,7 +19,12 @@ from bsr_patches import (
     read_status,
     restore_binaries,
 )
-from bsr_reverse import is_track_reversed, restore_track_meta, reverse_track_meta
+from bsr_reverse import (
+    get_track_meta_info,
+    prepare_normal_track_32,
+    restore_track_meta,
+    reverse_track_meta,
+)
 from bsr_track_editor import TrackEditorWindow
 from bsr_physics import (
     CAR_CLASSES,
@@ -275,33 +280,42 @@ class BSRModSuite(tk.Tk):
         self._rev_status_lbls: dict[str, ttk.Label] = {}
 
         for row, (key, label) in enumerate(self._rev_track_keys):
-            ttk.Label(grid_frame, text=label, width=22, font=("Segoe UI", 10, "bold")).grid(
+            ttk.Label(grid_frame, text=label, width=20, font=("Segoe UI", 10, "bold")).grid(
                 row=row, column=0, sticky="w", pady=5
             )
-            st_lbl = ttk.Label(grid_frame, text="Normalny", width=16, anchor="center")
-            st_lbl.grid(row=row, column=1, padx=10)
+            st_lbl = ttk.Label(grid_frame, text="Normalny (24)", width=22, anchor="center")
+            st_lbl.grid(row=row, column=1, padx=6)
             self._rev_status_lbls[key] = st_lbl
 
             tk.Button(
-                grid_frame, text="Odwróć (Wstecz)", bg=ACCENT, fg="white", relief="flat",
-                padx=12, pady=3, command=lambda k=key: self._set_track_reverse(k, True)
-            ).grid(row=row, column=2, padx=4)
+                grid_frame, text="Odwróć (32 pola)", bg=ACCENT, fg="white", relief="flat",
+                padx=10, pady=3, command=lambda k=key: self._set_track_mode(k, "reverse32")
+            ).grid(row=row, column=2, padx=3)
 
             tk.Button(
-                grid_frame, text="Normalny", bg="#3d4254", fg="white", relief="flat",
-                padx=12, pady=3, command=lambda k=key: self._set_track_reverse(k, False)
-            ).grid(row=row, column=3, padx=4)
+                grid_frame, text="Normalny (32 pola)", bg="#2d7d5e", fg="white", relief="flat",
+                padx=10, pady=3, command=lambda k=key: self._set_track_mode(k, "normal32")
+            ).grid(row=row, column=3, padx=3)
+
+            tk.Button(
+                grid_frame, text="OEM (24)", bg="#3d4254", fg="white", relief="flat",
+                padx=8, pady=3, command=lambda k=key: self._set_track_mode(k, "oem")
+            ).grid(row=row, column=4, padx=3)
 
         btns = ttk.Frame(self.tab_rev, style="Card.TFrame")
         btns.pack(fill="x", padx=14, pady=(12, 12))
         tk.Button(
-            btns, text="Odwróć WSZYSTKIE 8 torów", bg=GREEN, fg="white", relief="flat",
-            font=("Segoe UI", 10, "bold"), pady=8, command=lambda: self._set_all_reverse(True)
-        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+            btns, text="Odwróć WSZYSTKIE (32 pola)", bg=ACCENT, fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), pady=8, command=lambda: self._set_all_mode("reverse32")
+        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
         tk.Button(
-            btns, text="Przywróć WSZYSTKIE (Normalne)", bg=RED, fg="white", relief="flat",
-            font=("Segoe UI", 10, "bold"), pady=8, command=lambda: self._set_all_reverse(False)
-        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+            btns, text="Normalne WSZYSTKIE (32 pola)", bg=GREEN, fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), pady=8, command=lambda: self._set_all_mode("normal32")
+        ).pack(side="left", fill="x", expand=True, padx=4)
+        tk.Button(
+            btns, text="Przywróć OEM (24 pola)", bg=RED, fg="white", relief="flat",
+            font=("Segoe UI", 9, "bold"), pady=8, command=lambda: self._set_all_mode("oem")
+        ).pack(side="right", fill="x", expand=True, padx=(4, 0))
 
         tk.Button(
             self.tab_rev, text="Otwórz Wizualny Edytor 2D Pól Startowych (Auto-Siatka F1)",
@@ -311,35 +325,47 @@ class BSRModSuite(tk.Tk):
 
     def _refresh_reverse_ui(self):
         for key, _label in self._rev_track_keys:
-            rev = is_track_reversed(self.game_root, key)
+            rev, n_grid = get_track_meta_info(self.game_root, key)
             lbl = self._rev_status_lbls[key]
-            lbl.configure(
-                text="WSTECZ (Reverse)" if rev else "Normalny",
-                foreground="#78f0a0" if rev else FG_MUTED,
-            )
+            if rev:
+                txt = f"WSTECZ ({n_grid} pól)"
+                col = "#78f0a0"
+            elif n_grid >= 32:
+                txt = f"Normalny ({n_grid} pola)"
+                col = "#56c8ff"
+            else:
+                txt = f"Normalny OEM ({n_grid})"
+                col = FG_MUTED
+            lbl.configure(text=txt, foreground=col)
 
-    def _set_track_reverse(self, key: str, reverse: bool):
+    def _set_track_mode(self, key: str, mode: str):
         src = self.game_root / "!Backup_oem" / "Data" / "Tracks" / f"{key}_meta.fso"
         dst = self.game_root / "Data" / "Tracks" / f"{key}_meta.fso"
         try:
-            if reverse:
+            if mode == "reverse32":
                 res = reverse_track_meta(src, dst)
                 self.status_var.set(
-                    f"Odwrócono tor {key} ({res['gridpos']} pól, {res['checkpoints']} bramek, {res['ai_lines']} linii AI)!"
+                    f"Odwrócono tor {key} ({res['gridpos']} pól za CP1, {res['checkpoints']} bramek, {res['ai_lines']} linii AI)!"
                 )
+            elif mode == "normal32":
+                total = prepare_normal_track_32(self.game_root, key)
+                self.status_var.set(f"Ustawiono normalny tor {key} z {total} polami startowymi F1 za CP1!")
             else:
                 restore_track_meta(self.game_root, key)
-                self.status_var.set(f"Przywrócono normalny kierunek toru {key}.")
+                self.status_var.set(f"Przywrócono oryginalny plik OEM {key}_meta.fso (24 pola).")
             self._refresh_reverse_ui()
         except Exception as e:
             messagebox.showerror("Błąd", str(e))
 
-    def _set_all_reverse(self, reverse: bool):
+    def _set_all_mode(self, mode: str):
         for key, _ in self._rev_track_keys:
-            self._set_track_reverse(key, reverse)
-        self.status_var.set(
-            "Wszystkie 8 torów ustawione WSTECZ!" if reverse else "Wszystkie 8 torów przywrócone do normy."
-        )
+            self._set_track_mode(key, mode)
+        msg_map = {
+            "reverse32": "Wszystkie 8 torów ustawione WSTECZ z 32 polami startowymi!",
+            "normal32": "Wszystkie 8 torów ustawione NORMALNIE z 32 polami startowymi!",
+            "oem": "Wszystkie 8 torów przywrócone do oryginału OEM (24 pola).",
+        }
+        self.status_var.set(msg_map.get(mode, "Gotowe."))
 
     # ---------------- TAB 3: MATERIALS (Materials.bin) ----------------
     def _build_materials_tab(self):
@@ -567,10 +593,11 @@ class BSRModSuite(tk.Tk):
             self.mins_lbl.configure(text=f"{st.endurance_minutes} min")
             self.sqrt_var.set(st.bamms_sqrt_guard)
             self.patch_status_var.set(
-                f"EXE: Limit AI = {st.default_max_opp} (morecars: {st.morecars_max_opp}) | "
-                f"Tablica HUD: {'32 auta (OK)' if st.hud_32_cars else 'Oryginał (12 aut)'} | "
-                f"Slot '20 MINS' = {st.endurance_minutes} min\n"
-                f"bamms.dll: Ochrona sqrt DOMAIN error = {'WŁĄCZONA' if st.bamms_sqrt_guard else 'Wyłączona (oryginał)'}"
+                f"EXE: Limit AI = {st.default_max_opp} | "
+                f"HUD: {'32 auta (OK)' if st.hud_32_cars else 'Oryg. (12)'} | "
+                f"Kolizje >20 par: {'OCHRONA OK' if st.collision_guard else 'Brak (ryzyko 0x48431A)'} | "
+                f"20 MINS = {st.endurance_minutes}m\n"
+                f"bamms: Ochrona sqrt DOMAIN error = {'WŁĄCZONA' if st.bamms_sqrt_guard else 'Wyłączona (oryginał)'}"
             )
         except Exception as e:
             self.patch_status_var.set(f"Nie udało się odczytać stanu: {e}")

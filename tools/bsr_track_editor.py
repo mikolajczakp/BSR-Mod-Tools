@@ -123,7 +123,13 @@ class TrackEditorWindow(tk.Toplevel):
         cmb.bind("<<ComboboxSelected>>", lambda _e: self.load_track(self.track_var.get()))
 
         tk.Button(
-            top, text="Auto-Siatka F1 (wzdłuż AI)", bg=ACCENT, fg="white",
+            top, text="Auto-Siatka za CP1 (32 pola)", bg=ACCENT, fg="white",
+            relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=5,
+            command=self._auto_align_behind_cp1
+        ).pack(side="left", padx=3)
+
+        tk.Button(
+            top, text="Auto-Siatka za #1", bg="#2d6da3", fg="white",
             relief="flat", font=("Segoe UI", 9, "bold"), padx=10, pady=5,
             command=self._auto_align_grid
         ).pack(side="left", padx=3)
@@ -247,16 +253,10 @@ class TrackEditorWindow(tk.Toplevel):
             low = name.lower()
             pts = _read_xyz_list(self.buf, vs, nv)
             if "_aisl" in low or "_aisr" in low:
-                self.borders.append(pts)
+                self.borders.append(pts[0::3] if (len(pts) >= 9 and len(pts) % 3 == 0) else pts)
             elif "_aii01" in low and not self.ai_line:
-                # BSR AI lines store Bezier triplets [Anchor, HandleIn, HandleOut];
-                # pick the stride-3 subsequence (k=0,1,2) with the shortest smooth path!
-                if len(pts) >= 9 and len(pts) % 3 == 0:
-                    def _poly_len(seq):
-                        return sum(math.hypot(seq[i][0]-seq[i-1][0], seq[i][1]-seq[i-1][1]) for i in range(1, len(seq)))
-                    self.ai_line = min((pts[k::3] for k in (0, 1, 2)), key=_poly_len)
-                else:
-                    self.ai_line = pts
+                # BSR AI lines store Bezier triplets [Anchor, HandleIn, HandleOut] -> index 0::3 are Anchors!
+                self.ai_line = pts[0::3] if (len(pts) >= 9 and len(pts) % 3 == 0) else pts
             elif "checkpoint" in low and not low.endswith("p"):
                 m = re.search(r"checkpoint(\d+)$", low)
                 if m and nv >= 4:
@@ -444,20 +444,48 @@ class TrackEditorWindow(tk.Toplevel):
         self.angle_var.set(round(g["angle"]))
         self.redraw()
 
-    def _auto_align_grid(self):
-        """Direction-aware F1 grid placement along AI line (works for BOTH Normal & Reverse!)."""
-        if len(self.ai_line) < 10 or not self.grids:
-            messagebox.showwarning("Brak linii AI", "Nie znaleziono linii AI (aii01) na tym torze.")
+    def _ensure_32_slots(self) -> None:
+        if len(self.grids) < 32:
+            t = self.track_var.get()
+            p = self.game_root / "Data" / "Tracks" / f"{t}_meta.fso"
+            self._save_track()
+            expand_gridpos_to_32(p)
+            self.load_track(t)
+
+    def _auto_align_behind_cp1(self):
+        """Expand to 32 slots if needed, place #1 2.2m behind green CP1, align all 32, and save."""
+        self._ensure_32_slots()
+        cp1 = next((pts for num, _vs, pts in self.checkpoints if num == 1), None)
+        if not cp1 or len(self.ai_line) < 10 or not self.grids:
+            self._auto_align_grid()
             return
 
-        # Deduplicate consecutive identical points on AI line
         pts = [self.ai_line[0]]
         for p in self.ai_line[1:]:
             if math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) > 0.05:
                 pts.append(p)
         n_ai = len(pts)
 
-        # Match gridpos01 by BOTH closest position AND matching heading direction!
+        cx = (cp1[0][0] + cp1[3][0]) / 2.0
+        cy = (cp1[0][1] + cp1[3][1]) / 2.0
+        start_idx = min(range(n_ai), key=lambda i: math.hypot(pts[i][0] - cx, pts[i][1] - cy))
+        self._place_f1_from_ai_index(pts, start_idx, base_dist=2.2)
+        self._save_track()
+        self.status_var.set(f"Ułożono i ZAPISANO {len(self.grids)} pól startowych tuż za zielonym CP1!")
+
+    def _auto_align_grid(self):
+        """Direction-aware F1 grid placement behind current Pole Position #1 (auto-expands to 32 & saves)."""
+        self._ensure_32_slots()
+        if len(self.ai_line) < 10 or not self.grids:
+            messagebox.showwarning("Brak linii AI", "Nie znaleziono linii AI (aii01) na tym torze.")
+            return
+
+        pts = [self.ai_line[0]]
+        for p in self.ai_line[1:]:
+            if math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) > 0.05:
+                pts.append(p)
+        n_ai = len(pts)
+
         g0 = self.grids[0]
         g0_rad = math.radians(g0["angle"])
         g0_fx, g0_fy = math.cos(g0_rad), math.sin(g0_rad)
@@ -470,11 +498,15 @@ class TrackEditorWindow(tk.Toplevel):
             ln = math.hypot(tx, ty) or 1.0
             dot = (tx / ln) * g0_fx + (ty / ln) * g0_fy
             dist = math.hypot(p[0] - g0["mx"], p[1] - g0["my"])
-            # Strongly penalize opposite-direction legs of hairpins
             return dist + (0.0 if dot > 0.0 else 50.0)
 
         start_idx = min(range(n_ai), key=score_idx)
+        self._place_f1_from_ai_index(pts, start_idx, base_dist=0.0)
+        self._save_track()
+        self.status_var.set(f"Ułożono i ZAPISANO równą siatkę F1 ({len(self.grids)} pól) za polem #1!")
 
+    def _place_f1_from_ai_index(self, pts: list[tuple[float, float, float]], start_idx: int, base_dist: float):
+        n_ai = len(pts)
         row_step = self.row_spacing_var.get()
         col_off = self.col_offset_var.get()
 
@@ -491,7 +523,6 @@ class TrackEditorWindow(tk.Toplevel):
                     x = p_cur[0] + (p_prv[0] - p_cur[0]) * t
                     y = p_cur[1] + (p_prv[1] - p_cur[1]) * t
                     z = p_cur[2] + (p_prv[2] - p_cur[2]) * t
-                    # Smoothed forward tangent over +-2 points along AI line
                     p_ahead = pts[(cur + 2) % n_ai]
                     p_behind = pts[(prv - 2) % n_ai]
                     tx = p_ahead[0] - p_behind[0]
@@ -501,11 +532,10 @@ class TrackEditorWindow(tk.Toplevel):
                 rem -= seg
                 cur = prv
             p = pts[start_idx]
-            return p[0], p[1], p[2], g0_fx, g0_fy
+            return p[0], p[1], p[2], 1.0, 0.0
 
         for idx, g in enumerate(self.grids):
-            # Clean staggered 2-column F1 grid: even=left, odd=right, half-row stagger
-            dist = idx * (row_step * 0.65)
+            dist = base_dist + idx * (row_step * 0.68)
             side = -col_off if (idx % 2 == 0) else col_off
             x, y, z, tx, ty = sample_back(dist)
             g["mx"] = x + ty * side
@@ -514,7 +544,6 @@ class TrackEditorWindow(tk.Toplevel):
             g["angle"] = math.degrees(math.atan2(ty, tx)) % 360.0
 
         self.redraw()
-        self.status_var.set(f"Ułożono równą siatkę F1 dla {len(self.grids)} pól wzdłuż linii AI! Kliknij 'Zapisz'.")
 
     def _expand_to_32(self):
         t = self.track_var.get()
@@ -527,8 +556,8 @@ class TrackEditorWindow(tk.Toplevel):
             self._save_track()
             count = expand_gridpos_to_32(p)
             self.load_track(t)
-            self._auto_align_grid()
-            self.status_var.set(f"Rozszerzono {t}_meta.fso do {count} pól startowych! Kliknij 'Zapisz *_meta.fso'.")
+            self._auto_align_behind_cp1()
+            self.status_var.set(f"Rozszerzono i zapisano {t}_meta.fso ({count} pól startowych za CP1)!")
         except Exception as e:
             messagebox.showerror("Błąd rozszerzania", str(e))
 

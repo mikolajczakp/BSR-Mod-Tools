@@ -9,6 +9,7 @@ Reverses a track's direction cleanly in-place without changing file size:
 """
 
 from pathlib import Path
+import math
 import re
 import shutil
 import struct
@@ -61,6 +62,31 @@ def _flip_segment(verts: list[bytes]) -> list[bytes]:
     return list(reversed(verts))
 
 
+def _reverse_bezier_spline(verts: list[bytes]) -> list[bytes]:
+    """Reverse Vesc/3dsMax cubic Bezier triplets [Anchor, In, Out] -> [Anchor, Out, In]."""
+    if len(verts) >= 3 and len(verts) % 3 == 0:
+        out: list[bytes] = []
+        for k in range(len(verts) - 3, -1, -3):
+            out.append(verts[k])      # Anchor stays at index 0 of triplet
+            out.append(verts[k + 2])  # old HandleOut becomes new HandleIn
+            out.append(verts[k + 1])  # old HandleIn becomes new HandleOut
+        return out
+    return list(reversed(verts))
+
+
+def _pack_seg6(ax: float, ay: float, az: float, bx: float, by: float, bz: float) -> list[bytes]:
+    dx, dy, dz = bx - ax, by - ay, bz - az
+    pts = [
+        (ax, ay, az),
+        (ax, ay, az),
+        (ax + dx / 3.0, ay + dy / 3.0, az + dz / 3.0),
+        (bx, by, bz),
+        (ax + 2.0 * dx / 3.0, ay + 2.0 * dy / 3.0, az + 2.0 * dz / 3.0),
+        (bx, by, bz),
+    ]
+    return [struct.pack("<3f", *p) for p in pts]
+
+
 def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
     """Generate a reversed *_meta.fso from an original backup."""
     buf = bytearray(src_path.read_bytes())
@@ -86,10 +112,10 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
             if m_num:
                 checkpoints.append((int(m_num.group(1)), v_start, nv))
 
-        # 3. AI racing lines & borders -> reverse vertex order!
+        # 3. AI racing lines & borders -> reverse Bezier triplets [Anchor, In, Out] -> [Anchor, Out, In]!
         elif any(k in low for k in ("_aii", "_aisl", "_aisr")):
             verts = _read_verts(buf, v_start, nv)
-            verts.reverse()
+            verts = _reverse_bezier_spline(verts)
             _write_verts(buf, v_start, verts)
             # Swap left/right border names so left becomes right in reverse
             if "_aisl" in low:
@@ -102,20 +128,8 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
                     buf[node_off + idx + 4] = ord("l")
             ai_count += 1
 
-    # Reverse checkpoint 01's vertices in-place (keeps start/finish line, flips direction)
-    # and swap vertices of checkpoint 02..N in reverse order (also flipping each!)
-    # Flip all gridpos 180 deg AND reverse order of main grid 01..08
-    # so Pole Position (01) is at the front of the reversed straight and player starts at the back!
-    grid_slots.sort(key=lambda x: x[0])
-    flipped_grid = [_flip_segment(_read_verts(buf, vs, nv)) for _, vs, nv in grid_slots]
-    if len(flipped_grid) >= 8:
-        flipped_grid[:8] = list(reversed(flipped_grid[:8]))
-    for (_, vs, nv), vv in zip(grid_slots, flipped_grid):
-        if len(vv) == nv:
-            _write_verts(buf, vs, vv)
-
     # Reverse ALL regular lap checkpoints [cp01..cpN] -> [cpN..cp01], flip each normal,
-    # and shift start/finish line 2 checkpoints further ahead along the reverse track!
+    # and shift start/finish line 2 checkpoints further ahead onto a clean straight!
     checkpoints.sort(key=lambda x: x[0])
     if checkpoints:
         flipped = [_flip_segment(_read_verts(buf, vs, nv)) for _, vs, nv in checkpoints]
@@ -127,19 +141,129 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
                 _write_verts(buf, vs, vv)
 
     dst_path.write_bytes(buf)
+    # Expand to 32 gridpos slots AND place a clean 32-car F1 grid right behind new CP1!
+    total_grid = expand_gridpos_to_32(dst_path)
+    auto_place_grid_behind_cp1(dst_path)
     return {
-        "gridpos": len(grid_slots),
+        "gridpos": total_grid,
         "checkpoints": len(checkpoints),
         "ai_lines": ai_count,
     }
 
 
-def is_track_reversed(game_root: Path, track: str) -> bool:
+def auto_place_grid_behind_cp1(meta_path: Path, row_step: float = 1.6, col_off: float = 0.70) -> int:
+    """Place all gridpos (up to 32) in a clean staggered 2-column F1 grid starting 2.2m behind CP1."""
+    buf = bytearray(meta_path.read_bytes())
+    nodes, meshes = _parse_meta_fso(bytes(buf))
+
+    ai_raw: list[tuple[float, float, float]] = []
+    cp1_pts: list[tuple[float, float, float]] = []
+    grid_slots: list[tuple[int, int, int]] = []
+
+    for (_off, name), (vs, nv) in zip(nodes, meshes):
+        low = name.lower()
+        if "_aii01" in low and not ai_raw:
+            ai_raw = [struct.unpack_from("<3f", buf, vs + i * 12) for i in range(nv)]
+        elif low.endswith("checkpoint01") and nv >= 4:
+            cp1_pts = [struct.unpack_from("<3f", buf, vs + i * 12) for i in range(nv)]
+        elif "gridpos" in low:
+            m = re.search(r"gridpos(\d+)", low)
+            if m and nv == 6:
+                grid_slots.append((int(m.group(1)), vs, nv))
+
+    if len(ai_raw) < 9 or len(cp1_pts) < 4 or not grid_slots:
+        return len(grid_slots)
+
+    anchors = ai_raw[0::3] if len(ai_raw) % 3 == 0 else ai_raw
+    pts = [anchors[0]]
+    for p in anchors[1:]:
+        if math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) > 0.05:
+            pts.append(p)
+    n_ai = len(pts)
+
+    cx = (cp1_pts[0][0] + cp1_pts[3][0]) / 2.0
+    cy = (cp1_pts[0][1] + cp1_pts[3][1]) / 2.0
+    start_idx = min(range(n_ai), key=lambda i: math.hypot(pts[i][0] - cx, pts[i][1] - cy))
+
+    def sample_back(dist_m: float) -> tuple[float, float, float, float, float]:
+        rem = dist_m
+        cur = start_idx
+        for _ in range(n_ai * 2):
+            prv = (cur - 1) % n_ai
+            pc, pp = pts[cur], pts[prv]
+            seg = math.hypot(pp[0] - pc[0], pp[1] - pc[1])
+            if seg >= rem and seg > 1e-5:
+                t = rem / seg
+                x = pc[0] + (pp[0] - pc[0]) * t
+                y = pc[1] + (pp[1] - pc[1]) * t
+                z = pc[2] + (pp[2] - pc[2]) * t
+                pa = pts[(cur + 2) % n_ai]
+                pb = pts[(prv - 2) % n_ai]
+                tx, ty = pa[0] - pb[0], pa[1] - pb[1]
+                tl = math.hypot(tx, ty) or 1.0
+                return x, y, z, tx / tl, ty / tl
+            rem -= seg
+            cur = prv
+        p0 = pts[start_idx]
+        return p0[0], p0[1], p0[2], 1.0, 0.0
+
+    grid_slots.sort(key=lambda g: g[0])
+    half_len = 0.41
+    for idx, (_gnum, vs, _nv) in enumerate(grid_slots):
+        dist = 2.2 + idx * (row_step * 0.68)
+        side = -col_off if (idx % 2 == 0) else col_off
+        x, y, z, tx, ty = sample_back(dist)
+        mx = x + ty * side
+        my = y - tx * side
+        dx = tx * half_len
+        dy = ty * half_len
+        _write_verts(buf, vs, _pack_seg6(mx - dx, my - dy, z, mx + dx, my + dy, z))
+
+    meta_path.write_bytes(buf)
+    return len(grid_slots)
+
+
+def get_track_meta_info(game_root: Path, track: str) -> tuple[bool, int]:
+    """Return (is_reversed_direction, num_gridpos) by checking actual AI spline direction."""
     src = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}_meta.fso"
     dst = game_root / "Data" / "Tracks" / f"{track}_meta.fso"
-    if not src.exists() or not dst.exists():
-        return False
-    return src.read_bytes() != dst.read_bytes()
+    if not dst.exists():
+        return False, 0
+    dst_bytes = dst.read_bytes()
+    d_nodes, d_meshes = _parse_meta_fso(dst_bytes)
+    num_grid = sum(1 for _, n in d_nodes if "gridpos" in n.lower())
+    if not src.exists():
+        return False, num_grid
+    src_bytes = src.read_bytes()
+    if src_bytes == dst_bytes:
+        return False, num_grid
+    # Compare CP1 midpoint or aii01 start tangent against OEM to distinguish 32-slot Normal vs Reversed
+    s_nodes, s_meshes = _parse_meta_fso(src_bytes)
+    s_cp1 = next(((vs, nv) for (_, n), (vs, nv) in zip(s_nodes, s_meshes) if n.lower().endswith("checkpoint01")), None)
+    d_cp1 = next(((vs, nv) for (_, n), (vs, nv) in zip(d_nodes, d_meshes) if n.lower().endswith("checkpoint01")), None)
+    if s_cp1 and d_cp1:
+        sp0 = struct.unpack_from("<3f", src_bytes, s_cp1[0])
+        dp0 = struct.unpack_from("<3f", dst_bytes, d_cp1[0])
+        if math.hypot(sp0[0] - dp0[0], sp0[1] - dp0[1]) > 0.5:
+            return True, num_grid
+    return False, num_grid
+
+
+def is_track_reversed(game_root: Path, track: str) -> bool:
+    rev, _ = get_track_meta_info(game_root, track)
+    return rev
+
+
+def prepare_normal_track_32(game_root: Path, track: str) -> int:
+    """Restore normal track from !Backup_oem AND expand + align 32 grid slots for 31-car races."""
+    src = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}_meta.fso"
+    dst = game_root / "Data" / "Tracks" / f"{track}_meta.fso"
+    if not src.exists():
+        return 0
+    shutil.copy2(src, dst)
+    total = expand_gridpos_to_32(dst)
+    auto_place_grid_behind_cp1(dst)
+    return total
 
 
 def expand_gridpos_to_32(meta_path: Path) -> int:
