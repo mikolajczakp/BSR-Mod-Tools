@@ -9,11 +9,11 @@
 //! Supports separate Front & Rear tire grip + Steering boost for real RWD drifting!
 
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -146,6 +146,9 @@ extern "system" {
     fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
     fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> i32;
     fn SetUnhandledExceptionFilter(filter: Option<TopLevelExceptionFilter>) -> *mut c_void;
+    fn AddVectoredExceptionHandler(first: u32, handler: Option<TopLevelExceptionFilter>) -> *mut c_void;
+    fn VirtualProtect(addr: *mut c_void, size: usize, new_prot: u32, old_prot: *mut u32) -> i32;
+    fn GetFileAttributesA(lp_file_name: *const c_char) -> u32;
     fn GetCurrentProcessId() -> u32;
     fn GetLastError() -> u32;
 }
@@ -328,6 +331,669 @@ static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static ARROW_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static LAST_RACE_SIG: AtomicUsize = AtomicUsize::new(0);
+
+// --- Native In-Game Menu Options (Reverse Track, AI Difficulty, UI Scale) + Hooks ---
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_READWRITE: u32 = 0x04;
+const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
+
+const VA_IAT_CREATE_FILE_A: usize = 0x004C_D120;
+const VA_MENU_ADD_ITEM: usize = 0x0041_8900;
+const VA_MENU_GET_ITEM: usize = 0x0041_9710;
+const VA_MENU_CALC_POS: usize = 0x0041_78C0;
+const VA_CALL_MENU_POS_1: usize = 0x0041_92D9;
+const VA_CALL_MENU_POS_2: usize = 0x0041_9879;
+const VA_SR_SPACER_CALL: usize = 0x0043_1E2C;
+const VA_TT_SPACER_CALL: usize = 0x0043_1B7A;
+const VA_GET_SCREEN_SIZE: usize = 0x0047_4770;
+const VA_D3D_VTABLE: usize = 0x004C_EEF0;
+const VA_TRACK_INFO_PTR: usize = 0x004E_9804;
+
+const UI_SCALES: [f32; 5] = [1.00, 1.25, 1.50, 1.75, 2.00];
+const AI_TIER_DIRS: [&str; 5] = ["easy", "normal", "hard", "expert", "nightmare"];
+
+static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static INI_LOADED: AtomicBool = AtomicBool::new(false);
+static ORIG_CREATE_FILE_A: AtomicUsize = AtomicUsize::new(0);
+static ORIG_D3D_44: AtomicUsize = AtomicUsize::new(0);
+static ORIG_D3D_4C: AtomicUsize = AtomicUsize::new(0);
+static ORIG_D3D_50: AtomicUsize = AtomicUsize::new(0);
+
+static IN_GAME_REVERSE: AtomicI32 = AtomicI32::new(0);       // 0=NORMAL, 1=REVERSE
+static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2=HARD, 3=EXPERT, 4=NIGHTMARE
+static IN_GAME_UI_SCALE_IDX: AtomicI32 = AtomicI32::new(2);  // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
+
+static SR_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
+static TT_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
+static SR_ITEM_AI: AtomicUsize = AtomicUsize::new(0);
+static SR_ITEM_SCALE: AtomicUsize = AtomicUsize::new(0);
+static TRACK_DOTS_STATE: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+
+// Static null-terminated C strings for native in-game menu spinners
+static LBL_DIRECTION: &[u8] = b"DIRECTION\0";
+static HLP_DIRECTION: &[u8] = b"Drive track forward or in reverse.\0";
+static OPT_DIR_0: &[u8] = b"NORMAL\0";
+static OPT_DIR_1: &[u8] = b"REVERSE\0";
+static mut OPTS_DIRECTION: [*const c_char; 2] = [ptr::null(); 2];
+
+static LBL_AI_SKILL: &[u8] = b"AI SKILL\0";
+static HLP_AI_SKILL: &[u8] = b"Select AI opponent difficulty level.\0";
+static OPT_AI_0: &[u8] = b"EASY\0";
+static OPT_AI_1: &[u8] = b"NORMAL (OEM)\0";
+static OPT_AI_2: &[u8] = b"HARD\0";
+static OPT_AI_3: &[u8] = b"EXPERT\0";
+static OPT_AI_4: &[u8] = b"NIGHTMARE\0";
+static mut OPTS_AI_SKILL: [*const c_char; 5] = [ptr::null(); 5];
+
+static LBL_UI_SCALE: &[u8] = b"UI SCALE\0";
+static HLP_UI_SCALE: &[u8] = b"Scale HUD and menus for HD displays.\0";
+static OPT_SC_0: &[u8] = b"100%\0";
+static OPT_SC_1: &[u8] = b"125%\0";
+static OPT_SC_2: &[u8] = b"150%\0";
+static OPT_SC_3: &[u8] = b"175%\0";
+static OPT_SC_4: &[u8] = b"200%\0";
+static mut OPTS_UI_SCALE: [*const c_char; 5] = [ptr::null(); 5];
+
+fn current_ui_scale() -> f32 {
+    let idx = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4) as usize;
+    UI_SCALES[idx]
+}
+
+fn ensure_ini_loaded() {
+    if INI_LOADED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Ok(txt) = std::fs::read_to_string("bsr_mod.ini") {
+        for line in txt.lines() {
+            if let Some((k, v)) = line.trim().split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                if let Ok(val) = v.trim().parse::<i32>() {
+                    match key.as_str() {
+                        "reverse" => IN_GAME_REVERSE.store(val.clamp(0, 1), Ordering::Relaxed),
+                        "ai_difficulty" => IN_GAME_AI_TIER.store(val.clamp(0, 4), Ordering::Relaxed),
+                        "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn save_mod_ini() {
+    let rev = IN_GAME_REVERSE.load(Ordering::Relaxed).clamp(0, 1);
+    let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4);
+    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
+    let body = format!("reverse={}\nai_difficulty={}\nui_scale={}\n", rev, ai, sc);
+    let _ = std::fs::write("bsr_mod.ini", body);
+}
+
+unsafe fn sync_menu_spinner_values() {
+    let mut changed = false;
+
+    let sr_rev = SR_ITEM_REVERSE.load(Ordering::Relaxed);
+    let tt_rev = TT_ITEM_REVERSE.load(Ordering::Relaxed);
+    let cur_rev = IN_GAME_REVERSE.load(Ordering::Relaxed);
+    let mut next_rev = cur_rev;
+    if sr_rev != 0 && IsBadReadPtr((sr_rev + 0x28) as *const c_void, 4) == 0 {
+        let v = *((sr_rev + 0x28) as *const i32);
+        if v != cur_rev && (0..=1).contains(&v) {
+            next_rev = v;
+        }
+    }
+    if tt_rev != 0 && next_rev == cur_rev && IsBadReadPtr((tt_rev + 0x28) as *const c_void, 4) == 0 {
+        let v = *((tt_rev + 0x28) as *const i32);
+        if v != cur_rev && (0..=1).contains(&v) {
+            next_rev = v;
+        }
+    }
+    if next_rev != cur_rev {
+        IN_GAME_REVERSE.store(next_rev, Ordering::Relaxed);
+        if sr_rev != 0 && IsBadReadPtr((sr_rev + 0x28) as *const c_void, 4) == 0 {
+            *((sr_rev + 0x28) as *mut i32) = next_rev;
+        }
+        if tt_rev != 0 && IsBadReadPtr((tt_rev + 0x28) as *const c_void, 4) == 0 {
+            *((tt_rev + 0x28) as *mut i32) = next_rev;
+        }
+        changed = true;
+    }
+
+    let sr_ai = SR_ITEM_AI.load(Ordering::Relaxed);
+    if sr_ai != 0 && IsBadReadPtr((sr_ai + 0x28) as *const c_void, 4) == 0 {
+        let v = *((sr_ai + 0x28) as *const i32);
+        let cur = IN_GAME_AI_TIER.load(Ordering::Relaxed);
+        if v != cur && (0..=4).contains(&v) {
+            IN_GAME_AI_TIER.store(v, Ordering::Relaxed);
+            changed = true;
+        }
+    }
+
+    let sr_sc = SR_ITEM_SCALE.load(Ordering::Relaxed);
+    if sr_sc != 0 && IsBadReadPtr((sr_sc + 0x28) as *const c_void, 4) == 0 {
+        let v = *((sr_sc + 0x28) as *const i32);
+        let cur = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
+        if v != cur && (0..=4).contains(&v) {
+            IN_GAME_UI_SCALE_IDX.store(v, Ordering::Relaxed);
+            changed = true;
+        }
+    }
+
+    if changed {
+        save_mod_ini();
+    }
+}
+
+unsafe fn sync_track_minimap_dots(want_rev: bool) {
+    let Some(ti_u32) = safe_read_u32(VA_TRACK_INFO_PTR) else { return };
+    if ti_u32 < 0x10000 {
+        return;
+    }
+    let ti = ti_u32 as usize;
+    let Some(num_cp_u32) = safe_read_u32(ti + 0x990) else { return };
+    let num_cp = num_cp_u32 as usize;
+    if !(3..=32).contains(&num_cp) {
+        return;
+    }
+    let map = TRACK_DOTS_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = match map.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let cur_rev = *guard.get(&ti).unwrap_or(&false);
+    if cur_rev == want_rev {
+        return;
+    }
+    // Reverse dots[1..num_cp-1] for all 3 minimap sizes (S @ +0x994, M @ +0xA94, L @ +0xB94)
+    let n_dots = num_cp - 1;
+    for s in 0..3usize {
+        let base = ti + 0x994 + s * 0x100;
+        if IsBadReadPtr(base as *const c_void, num_cp * 8) != 0 {
+            continue;
+        }
+        let ptr = base as *mut u64;
+        for i in 0..(n_dots / 2) {
+            let a = 1 + i;
+            let b = n_dots - i;
+            let va = *ptr.add(a);
+            let vb = *ptr.add(b);
+            *ptr.add(a) = vb;
+            *ptr.add(b) = va;
+        }
+    }
+    guard.insert(ti, want_rev);
+    log_debug(&format!("[BSR Mod] Synced minimap red dots for TrackInfo=0x{:08X} (num_cp={}, reversed={})", ti, num_cp, want_rev));
+}
+
+type CreateFileAFn = unsafe extern "system" fn(
+    *const c_char, u32, u32, *mut c_void, u32, u32, *mut c_void
+) -> *mut c_void;
+
+unsafe extern "system" fn hook_create_file_a(
+    lp_file_name: *const c_char,
+    access: u32,
+    share: u32,
+    sec: *mut c_void,
+    disp: u32,
+    flags: u32,
+    tmpl: *mut c_void,
+) -> *mut c_void {
+    let orig_fn: CreateFileAFn = std::mem::transmute(ORIG_CREATE_FILE_A.load(Ordering::Relaxed));
+    if !lp_file_name.is_null() {
+        if let Ok(path_str) = CStr::from_ptr(lp_file_name).to_str() {
+            let low = path_str.to_ascii_lowercase();
+            // 1. Track meta file (*_meta.fso) -> redirect to *_meta_rev.fso if REVERSE enabled + flip minimap dots!
+            if low.ends_with("_meta.fso") && !low.ends_with("_meta_rev.fso") {
+                ensure_ini_loaded();
+                sync_menu_spinner_values();
+                let want_rev = IN_GAME_REVERSE.load(Ordering::Relaxed) != 0;
+                sync_track_minimap_dots(want_rev);
+                if want_rev {
+                    let rev_path = format!("{}_meta_rev.fso", &path_str[..path_str.len() - 9]);
+                    if let Ok(c_rev) = CString::new(rev_path.as_str()) {
+                        if GetFileAttributesA(c_rev.as_ptr()) != INVALID_FILE_ATTRIBUTES {
+                            log_debug(&format!("[BSR Mod] Reverse Track ON -> {}", rev_path));
+                            return orig_fn(c_rev.as_ptr(), access, share, sec, disp, flags, tmpl);
+                        }
+                    }
+                }
+            }
+            // 2. AI difficulty file (class_AI_<track>.bin) -> redirect to Data\AI_Presets\<tier>\class_AI_<track>.bin
+            else if low.contains("class_ai_") && low.ends_with(".bin") && !low.contains("ai_presets") {
+                ensure_ini_loaded();
+                sync_menu_spinner_values();
+                let tier_idx = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
+                let tier_dir = AI_TIER_DIRS[tier_idx];
+                if let Some(fname) = path_str.rsplit(['\\', '/']).next() {
+                    let ai_path = format!("Data\\AI_Presets\\{}\\{}", tier_dir, fname);
+                    if let Ok(c_ai) = CString::new(ai_path.as_str()) {
+                        if GetFileAttributesA(c_ai.as_ptr()) != INVALID_FILE_ATTRIBUTES {
+                            log_debug(&format!("[BSR Mod] AI Preset ({}) -> {}", tier_dir, ai_path));
+                            return orig_fn(c_ai.as_ptr(), access, share, sec, disp, flags, tmpl);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    orig_fn(lp_file_name, access, share, sec, disp, flags, tmpl)
+}
+
+type MenuAddItemFn = unsafe extern "fastcall" fn(usize, usize, u32, *const c_char, u32, u32, *const c_char) -> u8;
+type MenuGetItemFn = unsafe extern "fastcall" fn(usize, usize, u32, u32) -> usize;
+
+unsafe fn add_spinner_row(
+    menu: usize,
+    id: u32,
+    label: &'static [u8],
+    help: &'static [u8],
+    opts: *const *const c_char,
+    opt_count: i32,
+    initial_val: i32,
+) -> usize {
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    let get_fn: MenuGetItemFn = std::mem::transmute(VA_MENU_GET_ITEM);
+    add_fn(
+        menu,
+        0,
+        id,
+        label.as_ptr() as *const c_char,
+        0x0007_0000,
+        3, // list spinner
+        help.as_ptr() as *const c_char,
+    );
+    let count = *((menu + 0x18) as *const u32);
+    if count == 0 {
+        return 0;
+    }
+    let item = get_fn(menu, 0, count - 1, 0);
+    if item != 0 {
+        *((item + 0x28) as *mut i32) = initial_val.clamp(0, opt_count - 1);
+        *((item + 0x2C) as *mut i32) = opt_count;
+        *((item + 0x34) as *mut u8) = 1; // wrap around
+        *((item + 0x30) as *mut usize) = opts as usize;
+    }
+    item
+}
+
+unsafe fn init_static_option_tables() {
+    OPTS_DIRECTION = [OPT_DIR_0.as_ptr() as *const c_char, OPT_DIR_1.as_ptr() as *const c_char];
+    OPTS_AI_SKILL = [
+        OPT_AI_0.as_ptr() as *const c_char,
+        OPT_AI_1.as_ptr() as *const c_char,
+        OPT_AI_2.as_ptr() as *const c_char,
+        OPT_AI_3.as_ptr() as *const c_char,
+        OPT_AI_4.as_ptr() as *const c_char,
+    ];
+    OPTS_UI_SCALE = [
+        OPT_SC_0.as_ptr() as *const c_char,
+        OPT_SC_1.as_ptr() as *const c_char,
+        OPT_SC_2.as_ptr() as *const c_char,
+        OPT_SC_3.as_ptr() as *const c_char,
+        OPT_SC_4.as_ptr() as *const c_char,
+    ];
+}
+
+unsafe extern "fastcall" fn hook_sr_spacer(
+    menu: usize,
+    _edx: usize,
+    id: u32,
+    label: *const c_char,
+    flags: u32,
+    item_type: u32,
+    help: *const c_char,
+) -> u8 {
+    ensure_ini_loaded();
+    init_static_option_tables();
+    let rev = IN_GAME_REVERSE.load(Ordering::Relaxed);
+    let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed);
+    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
+
+    let it_rev = add_spinner_row(menu, 200, LBL_DIRECTION, HLP_DIRECTION, ptr::addr_of!(OPTS_DIRECTION) as *const *const c_char, 2, rev);
+    let it_ai = add_spinner_row(menu, 201, LBL_AI_SKILL, HLP_AI_SKILL, ptr::addr_of!(OPTS_AI_SKILL) as *const *const c_char, 5, ai);
+    let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
+    SR_ITEM_REVERSE.store(it_rev, Ordering::Relaxed);
+    SR_ITEM_AI.store(it_ai, Ordering::Relaxed);
+    SR_ITEM_SCALE.store(it_sc, Ordering::Relaxed);
+    log_debug(&format!(
+        "[BSR Mod] Injected native Single Race options: DIRECTION(0x{:X}), AI SKILL(0x{:X}), UI SCALE(0x{:X})",
+        it_rev, it_ai, it_sc
+    ));
+
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+unsafe extern "fastcall" fn hook_tt_spacer(
+    menu: usize,
+    _edx: usize,
+    id: u32,
+    label: *const c_char,
+    flags: u32,
+    item_type: u32,
+    help: *const c_char,
+) -> u8 {
+    ensure_ini_loaded();
+    init_static_option_tables();
+    let rev = IN_GAME_REVERSE.load(Ordering::Relaxed);
+    let it_rev = add_spinner_row(menu, 200, LBL_DIRECTION, HLP_DIRECTION, ptr::addr_of!(OPTS_DIRECTION) as *const *const c_char, 2, rev);
+    TT_ITEM_REVERSE.store(it_rev, Ordering::Relaxed);
+
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+// --- Native GPU UI / HUD Scaling Hooks (virtual 2D canvas + hardware D3D scaling) ---
+
+unsafe extern "fastcall" fn hook_get_screen_size(
+    this: usize,
+    _edx: usize,
+    out_w: *mut i32,
+    out_h: *mut i32,
+) {
+    let p0 = *(this as *const usize);
+    let (w, h) = if p0 != 0 {
+        (*((p0 + 4) as *const i32), *((p0 + 8) as *const i32))
+    } else {
+        let p4 = *((this + 4) as *const usize);
+        if p4 != 0 {
+            (*((p4 + 0x2C) as *const i32), *((p4 + 0x30) as *const i32))
+        } else {
+            return;
+        }
+    };
+    let s = current_ui_scale();
+    if s > 1.01 {
+        *out_w = ((w as f32) / s).round() as i32;
+        *out_h = ((h as f32) / s).round() as i32;
+    } else {
+        *out_w = w;
+        *out_h = h;
+    }
+}
+
+type MenuCalcPosFn = unsafe extern "fastcall" fn(usize, usize, *mut i32, *mut i32);
+
+unsafe extern "fastcall" fn hook_menu_calc_pos(
+    this: usize,
+    _edx: usize,
+    out_x: *mut i32,
+    out_y: *mut i32,
+) {
+    sync_menu_spinner_values();
+    let orig_fn: MenuCalcPosFn = std::mem::transmute(VA_MENU_CALC_POS);
+    let s = current_ui_scale();
+    if s <= 1.01 {
+        orig_fn(this, 0, out_x, out_y);
+        return;
+    }
+    // Temporarily expose virtual (w/s, h/s) in Renderer+0x0C/+0x10 so Menu centers cleanly!
+    let mut renderer: usize = 0;
+    let mut saved_w: i32 = 0;
+    let mut saved_h: i32 = 0;
+    if let Some(a) = safe_read_u32(this + 0x6C) {
+        if let Some(b) = safe_read_u32(a as usize + 0x1CC) {
+            if let Some(c) = safe_read_u32(b as usize + 0x12C) {
+                if let Some(r) = safe_read_u32(c as usize + 0x90) {
+                    if r >= 0x10000 {
+                        renderer = r as usize;
+                        saved_w = *((renderer + 0x0C) as *const i32);
+                        saved_h = *((renderer + 0x10) as *const i32);
+                        *((renderer + 0x0C) as *mut i32) = ((saved_w as f32) / s).round() as i32;
+                        *((renderer + 0x10) as *mut i32) = ((saved_h as f32) / s).round() as i32;
+                    }
+                }
+            }
+        }
+    }
+    orig_fn(this, 0, out_x, out_y);
+    if renderer != 0 {
+        *((renderer + 0x0C) as *mut i32) = saved_w;
+        *((renderer + 0x10) as *mut i32) = saved_h;
+    }
+}
+
+type D3dDraw44Fn = unsafe extern "fastcall" fn(usize, usize, usize, i32, *const i32, *const i32);
+type D3dDraw4CFn = unsafe extern "fastcall" fn(
+    usize, usize, usize, i32, *const i32, *const i32, *const i32, *const i32, *const i32, *const i32
+);
+type D3dDraw50Fn = unsafe extern "fastcall" fn(
+    usize, usize, usize, i32, *const i32, *const i32, *const i32, *const i32, *const i32, *const i32, *const i32, *const i32
+);
+
+#[inline]
+fn scale_span(pos: i32, len: i32, s: f32) -> (i32, i32) {
+    let p0 = ((pos as f32) * s).round() as i32;
+    if len >= 0 {
+        let p1 = (((pos + len) as f32) * s).round() as i32;
+        (p0, (p1 - p0).max(1))
+    } else {
+        let p1 = (((pos - len) as f32) * s).round() as i32;
+        (p0, -((p1 - p0).max(1)))
+    }
+}
+
+unsafe extern "fastcall" fn hook_d3d_draw_44(
+    this: usize,
+    _edx: usize,
+    tex: usize,
+    count: i32,
+    xs: *const i32,
+    ys: *const i32,
+) {
+    let orig44: D3dDraw44Fn = std::mem::transmute(ORIG_D3D_44.load(Ordering::Relaxed));
+    let s = current_ui_scale();
+    if s <= 1.01 || count <= 0 || tex == 0 || xs.is_null() || ys.is_null() {
+        orig44(this, 0, tex, count, xs, ys);
+        return;
+    }
+    let surf = *((tex + 0x04) as *const usize);
+    if surf == 0 {
+        orig44(this, 0, tex, count, xs, ys);
+        return;
+    }
+    let tw = *((surf + 0x2C) as *const i32);
+    let th = *((surf + 0x30) as *const i32);
+    let rw = *((this + 0x0C) as *const i32);
+    let rh = *((this + 0x10) as *const i32);
+    if tw <= 0 || th <= 0 || (tw >= rw - 8 && th >= rh - 8) {
+        orig44(this, 0, tex, count, xs, ys);
+        return;
+    }
+    let n = count as usize;
+    let mut nxs = Vec::with_capacity(n);
+    let mut nys = Vec::with_capacity(n);
+    let mut zxs = Vec::with_capacity(n);
+    let mut sws = Vec::with_capacity(n);
+    let mut shs = Vec::with_capacity(n);
+    let mut dws = Vec::with_capacity(n);
+    let mut dhs = Vec::with_capacity(n);
+    for i in 0..n {
+        let x = *xs.add(i);
+        let y = *ys.add(i);
+        let (sx0, dw) = scale_span(x, tw, s);
+        let (sy0, dh) = scale_span(y, th, s);
+        nxs.push(sx0);
+        nys.push(sy0);
+        zxs.push(0i32);
+        sws.push(tw);
+        shs.push(th);
+        dws.push(dw);
+        dhs.push(dh);
+    }
+    let orig50: D3dDraw50Fn = std::mem::transmute(ORIG_D3D_50.load(Ordering::Relaxed));
+    orig50(
+        this, 0, tex, count,
+        nxs.as_ptr(), nys.as_ptr(),
+        zxs.as_ptr(), zxs.as_ptr(),
+        sws.as_ptr(), shs.as_ptr(),
+        dws.as_ptr(), dhs.as_ptr(),
+    );
+}
+
+unsafe extern "fastcall" fn hook_d3d_draw_4c(
+    this: usize,
+    _edx: usize,
+    tex: usize,
+    count: i32,
+    xs: *const i32,
+    ys: *const i32,
+    src_x: *const i32,
+    src_y: *const i32,
+    src_w: *const i32,
+    src_h: *const i32,
+) {
+    let orig4c: D3dDraw4CFn = std::mem::transmute(ORIG_D3D_4C.load(Ordering::Relaxed));
+    let s = current_ui_scale();
+    if s <= 1.01 || count <= 0 || xs.is_null() || ys.is_null() || src_w.is_null() || src_h.is_null() {
+        orig4c(this, 0, tex, count, xs, ys, src_x, src_y, src_w, src_h);
+        return;
+    }
+    let n = count as usize;
+    let mut nxs = Vec::with_capacity(n);
+    let mut nys = Vec::with_capacity(n);
+    let mut dws = Vec::with_capacity(n);
+    let mut dhs = Vec::with_capacity(n);
+    for i in 0..n {
+        let (sx0, dw) = scale_span(*xs.add(i), *src_w.add(i), s);
+        let (sy0, dh) = scale_span(*ys.add(i), *src_h.add(i), s);
+        nxs.push(sx0);
+        nys.push(sy0);
+        dws.push(dw);
+        dhs.push(dh);
+    }
+    let orig50: D3dDraw50Fn = std::mem::transmute(ORIG_D3D_50.load(Ordering::Relaxed));
+    orig50(
+        this, 0, tex, count,
+        nxs.as_ptr(), nys.as_ptr(),
+        src_x, src_y, src_w, src_h,
+        dws.as_ptr(), dhs.as_ptr(),
+    );
+}
+
+unsafe extern "fastcall" fn hook_d3d_draw_50(
+    this: usize,
+    _edx: usize,
+    tex: usize,
+    count: i32,
+    xs: *const i32,
+    ys: *const i32,
+    src_x: *const i32,
+    src_y: *const i32,
+    src_w: *const i32,
+    src_h: *const i32,
+    dst_w: *const i32,
+    dst_h: *const i32,
+) {
+    let orig50: D3dDraw50Fn = std::mem::transmute(ORIG_D3D_50.load(Ordering::Relaxed));
+    let s = current_ui_scale();
+    if s <= 1.01 || count <= 0 || xs.is_null() || ys.is_null() || dst_w.is_null() || dst_h.is_null() {
+        orig50(this, 0, tex, count, xs, ys, src_x, src_y, src_w, src_h, dst_w, dst_h);
+        return;
+    }
+    let rw = *((this + 0x0C) as *const i32);
+    let rh = *((this + 0x10) as *const i32);
+    // Keep fullscreen splash / loading backgrounds untouched!
+    if count == 1 && (*dst_w).abs() >= rw - 8 && (*dst_h).abs() >= rh - 8 {
+        orig50(this, 0, tex, count, xs, ys, src_x, src_y, src_w, src_h, dst_w, dst_h);
+        return;
+    }
+    let n = count as usize;
+    let mut nxs = Vec::with_capacity(n);
+    let mut nys = Vec::with_capacity(n);
+    let mut dws = Vec::with_capacity(n);
+    let mut dhs = Vec::with_capacity(n);
+    for i in 0..n {
+        let (sx0, dw) = scale_span(*xs.add(i), *dst_w.add(i), s);
+        let (sy0, dh) = scale_span(*ys.add(i), *dst_h.add(i), s);
+        nxs.push(sx0);
+        nys.push(sy0);
+        dws.push(dw);
+        dhs.push(dh);
+    }
+    orig50(
+        this, 0, tex, count,
+        nxs.as_ptr(), nys.as_ptr(),
+        src_x, src_y, src_w, src_h,
+        dws.as_ptr(), dhs.as_ptr(),
+    );
+}
+
+unsafe fn patch_rel32(site: usize, opcode: u8, target: usize) {
+    let mut old: u32 = 0;
+    if VirtualProtect(site as *mut c_void, 5, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+        let p = site as *mut u8;
+        *p = opcode;
+        let rel = (target as isize).wrapping_sub((site + 5) as isize) as i32;
+        *((site + 1) as *mut i32) = rel;
+        VirtualProtect(site as *mut c_void, 5, old, &mut old);
+    }
+}
+
+unsafe fn patch_ptr(slot: usize, new_val: usize) -> usize {
+    let mut old: u32 = 0;
+    let mut prev = 0usize;
+    if VirtualProtect(slot as *mut c_void, 4, PAGE_READWRITE, &mut old) != 0 {
+        prev = *(slot as *const usize);
+        *(slot as *mut usize) = new_val;
+        VirtualProtect(slot as *mut c_void, 4, old, &mut old);
+    }
+    prev
+}
+
+unsafe extern "system" fn bsr_veh_filter(ep: *const ExceptionPointers) -> i32 {
+    if !ep.is_null() {
+        let er = (*ep).exception_record;
+        if !er.is_null() {
+            let code = (*er).exception_code;
+            // Log fatal hardware crashes only (ignore C++ / debugger exceptions)
+            if matches!(code, 0xC000_0005 | 0xC000_0094 | 0xC000_0090 | 0xC000_008E | 0xC000_001D | 0xC000_00FD) {
+                bsr_crash_filter(ep);
+            }
+        }
+    }
+    0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+unsafe fn install_early_hooks() {
+    if HOOKS_INSTALLED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // Verify we are inside Big Scale Racing.exe (check expected opcodes before patching!)
+    if *(VA_SR_SPACER_CALL as *const u8) != 0xE8 || *(VA_GET_SCREEN_SIZE as *const u8) != 0x8B {
+        return;
+    }
+    // 1. IAT CreateFileA hook (Reverse track + AI presets redirector)
+    let orig_cf = patch_ptr(VA_IAT_CREATE_FILE_A, hook_create_file_a as *const () as usize);
+    ORIG_CREATE_FILE_A.store(orig_cf, Ordering::Relaxed);
+
+    // 2. Native menu injection hooks (Single Race + Time Trial)
+    patch_rel32(VA_SR_SPACER_CALL, 0xE8, hook_sr_spacer as *const () as usize);
+    patch_rel32(VA_TT_SPACER_CALL, 0xE8, hook_tt_spacer as *const () as usize);
+
+    // 3. UI / HUD scaling hooks (GetScreenSize + Menu::CalcWindowPos + D3D 2D vtable)
+    patch_rel32(VA_GET_SCREEN_SIZE, 0xE9, hook_get_screen_size as *const () as usize);
+    patch_rel32(VA_CALL_MENU_POS_1, 0xE8, hook_menu_calc_pos as *const () as usize);
+    patch_rel32(VA_CALL_MENU_POS_2, 0xE8, hook_menu_calc_pos as *const () as usize);
+
+    let o44 = patch_ptr(VA_D3D_VTABLE + 0x44, hook_d3d_draw_44 as *const () as usize);
+    let o4c = patch_ptr(VA_D3D_VTABLE + 0x4C, hook_d3d_draw_4c as *const () as usize);
+    let o50 = patch_ptr(VA_D3D_VTABLE + 0x50, hook_d3d_draw_50 as *const () as usize);
+    ORIG_D3D_44.store(o44, Ordering::Relaxed);
+    ORIG_D3D_4C.store(o4c, Ordering::Relaxed);
+    ORIG_D3D_50.store(o50, Ordering::Relaxed);
+
+    // 4. Vectored Exception Handler so every crash is captured in bsr_debug.log
+    AddVectoredExceptionHandler(1, Some(bsr_veh_filter));
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllMain(_hinst: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
+    if reason == 1 {
+        // DLL_PROCESS_ATTACH: install lightweight memory hooks before WinMain / InitMenus!
+        install_early_hooks();
+    }
+    1
+}
 
 const MENU_ITEMS: usize = 10;
 
@@ -683,7 +1349,9 @@ fn orig() -> &'static OrigFns {
         }
         log_msg("Loaded bamms_orig.dll! Press Insert to open Numpad Mod Menu.");
         SetUnhandledExceptionFilter(Some(bsr_crash_filter));
-        log_debug("=== BSR Diagnostic & Crash Logger v0.7 initialized ===");
+        log_debug("=== BSR Diagnostic & Crash Logger v0.8 initialized ===");
+        install_early_hooks();
+        ensure_ini_loaded();
         start_overlay_thread();
         start_minimap_arrow_thread();
         OrigFns {
@@ -882,6 +1550,7 @@ fn start_overlay_thread() {
                 }
             }
 
+            sync_menu_spinner_values();
             thread::sleep(Duration::from_millis(30));
         }
     });
@@ -892,8 +1561,8 @@ fn start_overlay_thread() {
 const MM_BSS_PUB_CNT: usize = 0x0052_6D3C;
 const MM_BSS_SEQ: usize = 0x0052_6D40;
 const MM_BSS_ITEMS: usize = 0x0052_6D48;
-const MM_OVL_W: i32 = 640;
-const MM_OVL_H: i32 = 400;
+const MM_OVL_W: i32 = 960;
+const MM_OVL_H: i32 = 600;
 const ULW_ALPHA: u32 = 0x02;
 const AC_SRC_OVER: u8 = 0x00;
 const AC_SRC_ALPHA: u8 = 0x01;
@@ -1245,16 +1914,18 @@ fn start_minimap_arrow_thread() {
                     let client_w = (rc.right - rc.left).max(1);
                     let client_h = (rc.bottom - rc.top).max(1);
 
+                    let ui_s = current_ui_scale();
                     let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (MM_OVL_W * MM_OVL_H) as usize);
                     pixels.fill(0);
 
                     for &(sx, sy, ang, role, _prio) in &cars_buf[..n_cars] {
                         let (tint, sz, _) = role_tint_and_size(role);
-                        // 4Space D3D renders 1:1 into the window client rect with Y=0 at bottom!
-                        let win_x = sx;
-                        let win_y = client_h as f32 - sy;
+                        // 4Space D3D renders into client_h with Y=0 at bottom; multiply by ui_scale!
+                        let win_x = sx * ui_s;
+                        let win_y = client_h as f32 - sy * ui_s;
                         let win_ang = -ang;
-                        blit_rotated_arrow(pixels, MM_OVL_W, MM_OVL_H, &sprite, win_x, win_y, win_ang, tint, sz);
+                        let scaled_sz = sz * ui_s.powf(0.70);
+                        blit_rotated_arrow(pixels, MM_OVL_W, MM_OVL_H, &sprite, win_x, win_y, win_ang, tint, scaled_sz);
                     }
 
                     let pt_src = Point { x: 0, y: 0 };

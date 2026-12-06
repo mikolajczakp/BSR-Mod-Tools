@@ -16,6 +16,8 @@ import struct
 
 from bsr_crypto import xor_transform
 
+TRACKS = ("real80", "baanbreker", "de_sluis", "evmc", "KZS", "mach", "velodrome", "Zwolle")
+
 
 def _parse_meta_fso(data: bytes) -> tuple[list[tuple[int, str]], list[tuple[int, int]]]:
     """Return (nodes[(node_off, name)], meshes[(v_start, nv)])."""
@@ -89,7 +91,7 @@ def _pack_seg6(ax: float, ay: float, az: float, bx: float, by: float, bz: float)
     return [struct.pack("<3f", *p) for p in pts]
 
 
-def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
+def reverse_track_meta(src_path: Path, dst_path: Path, update_bin: bool = True) -> dict[str, int]:
     """Generate a reversed *_meta.fso from an original backup."""
     buf = bytearray(src_path.read_bytes())
     nodes, meshes = _parse_meta_fso(bytes(buf))
@@ -142,10 +144,11 @@ def reverse_track_meta(src_path: Path, dst_path: Path) -> dict[str, int]:
 
     dst_path.write_bytes(buf)
     # Also reverse the minimap red checkpoint dots in <track>.bin (sizes S/M/L at 0x3A0/0x4A0/0x5A0)
-    src_bin = src_path.with_name(src_path.name.replace("_meta.fso", ".bin"))
-    dst_bin = dst_path.with_name(dst_path.name.replace("_meta.fso", ".bin"))
-    if src_bin.exists():
-        reverse_track_bin_minimap_dots(src_bin, dst_bin, len(checkpoints))
+    if update_bin and dst_path.name.endswith("_meta.fso"):
+        src_bin = src_path.with_name(src_path.name.replace("_meta.fso", ".bin"))
+        dst_bin = dst_path.with_name(dst_path.name.replace("_meta.fso", ".bin"))
+        if src_bin.exists():
+            reverse_track_bin_minimap_dots(src_bin, dst_bin, len(checkpoints))
 
     # Expand to 32 gridpos slots AND place a clean 32-car F1 grid right behind CP1!
     total_grid = expand_gridpos_to_32(dst_path)
@@ -396,6 +399,31 @@ def expand_gridpos_to_32(meta_path: Path) -> int:
 
     meta_path.write_bytes(out)
     return 32
+
+
+def build_permanent_reverse_tracks(game_root: Path) -> list[tuple[str, int, int]]:
+    """Build permanent 32-slot normal (*_meta.fso) and reversed (*_meta_rev.fso) files for all 8 tracks.
+
+    Restores clean OEM Data\\Tracks\\<track>.bin (minimap red dots are flipped live in memory by bamms.dll!).
+    """
+    results: list[tuple[str, int, int]] = []
+    tracks_dir = game_root / "Data" / "Tracks"
+    for track in TRACKS:
+        oem_meta = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}_meta.fso"
+        oem_bin = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}.bin"
+        if not oem_meta.exists():
+            continue
+        # 1. Build clean 32-slot reversed track -> <track>_meta_rev.fso
+        rev_dst = tracks_dir / f"{track}_meta_rev.fso"
+        reverse_track_meta(oem_meta, rev_dst, update_bin=False)
+        rev_n = sum(1 for _, nm in _parse_meta_fso(rev_dst.read_bytes())[0] if "gridpos" in nm.lower())
+
+        # 2. Build clean 32-slot normal track -> <track>_meta.fso & restore OEM <track>.bin
+        norm_n = prepare_normal_track_32(game_root, track)
+        if oem_bin.exists():
+            shutil.copy2(oem_bin, tracks_dir / f"{track}.bin")
+        results.append((track, norm_n, rev_n))
+    return results
 
 
 def restore_track_meta(game_root: Path, track: str) -> bool:

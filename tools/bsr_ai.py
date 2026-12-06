@@ -179,6 +179,86 @@ def apply_ai_difficulty(game_root: Path, cfg: AIDifficultyConfig) -> int:
     return count
 
 
+def generate_all_ai_presets(game_root: Path) -> int:
+    """Generate all 5 AI difficulty presets into Data\\AI_Presets\\<key>\\class_AI_<track>.bin for in-game switching."""
+    total = 0
+    for key, (_label, cfg) in PRESETS.items():
+        out_dir = game_root / "Data" / "AI_Presets" / key
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for track in AI_TRACKS:
+            src = game_root / "!Backup_oem" / "Data" / f"class_AI_{track}.bin"
+            dst = out_dir / f"class_AI_{track}.bin"
+            if not src.exists():
+                continue
+            if key == "normal":
+                shutil.copy2(src, dst)
+                total += 1
+                continue
+            raw = bytearray(xor_transform(src.read_bytes()))
+            n = len(raw) // RECORD_STRIDE
+            for i in range(n):
+                b = i * RECORD_STRIDE
+                agg = struct.unpack_from("<f", raw, b + 0x4C)[0]
+                brk = struct.unpack_from("<f", raw, b + 0x50)[0]
+                sgap = struct.unpack_from("<f", raw, b + 0x64)[0]
+                caut = struct.unpack_from("<f", raw, b + 0x68)[0]
+                thr = struct.unpack_from("<f", raw, b + 0x74)[0]
+                c_ah1 = struct.unpack_from("<f", raw, b + 0x78)[0]
+                c_ah2 = struct.unpack_from("<f", raw, b + 0x7C)[0]
+                t_ah1 = struct.unpack_from("<f", raw, b + 0x80)[0]
+                t_ah2 = struct.unpack_from("<f", raw, b + 0x84)[0]
+                t_cap = struct.unpack_from("<f", raw, b + 0x88)[0]
+                c_nrm = struct.unpack_from("<f", raw, b + 0xA8)[0]
+                c_mul = struct.unpack_from("<f", raw, b + 0xAC)[0]
+
+                if cfg.throttle_floor < 0.85:
+                    scale_t = cfg.throttle_floor / 0.85
+                    new_thr = max(0.45, min(1.0, thr * scale_t))
+                    new_cap = max(0.45, min(1.0, t_cap * scale_t))
+                    new_agg = max(0.50, min(1.0, agg * scale_t))
+                else:
+                    new_thr = min(1.0, max(thr, cfg.throttle_floor))
+                    new_cap = min(1.0, max(t_cap, cfg.throttle_floor))
+                    new_agg = min(1.0, max(agg, cfg.throttle_floor))
+
+                new_c_nrm = max(0.65, min(1.50, c_nrm * cfg.corner_scale))
+                new_c_mul = max(0.75, min(1.65, c_mul * (1.0 + (cfg.corner_scale - 1.0) * 0.85)))
+                new_brk = max(2.20, min(8.00, brk * cfg.brake_dist_mul))
+
+                if cfg.disable_rubberband:
+                    new_c_ah1 = new_c_nrm
+                    new_c_ah2 = new_c_nrm
+                    new_t_ah1 = new_thr
+                    new_t_ah2 = new_thr
+                else:
+                    new_c_ah1 = max(0.40, min(1.40, c_ah1 * cfg.corner_scale))
+                    new_c_ah2 = max(0.35, min(1.40, c_ah2 * cfg.corner_scale))
+                    scale_t = cfg.throttle_floor / 0.85 if cfg.throttle_floor < 0.85 else 1.0
+                    new_t_ah1 = max(0.40, min(1.0, t_ah1 * scale_t))
+                    new_t_ah2 = max(0.35, min(1.0, t_ah2 * scale_t))
+
+                ta = max(0.0, min(1.0, cfg.traffic_aggression))
+                new_sgap = max(0.18, sgap * (1.0 - 0.82 * ta))
+                new_caut = max(0.10, caut * (1.0 - 0.78 * ta))
+
+                struct.pack_into("<f", raw, b + 0x4C, new_agg)
+                struct.pack_into("<f", raw, b + 0x50, new_brk)
+                struct.pack_into("<f", raw, b + 0x64, new_sgap)
+                struct.pack_into("<f", raw, b + 0x68, new_caut)
+                struct.pack_into("<f", raw, b + 0x74, new_thr)
+                struct.pack_into("<f", raw, b + 0x78, new_c_ah1)
+                struct.pack_into("<f", raw, b + 0x7C, new_c_ah2)
+                struct.pack_into("<f", raw, b + 0x80, new_t_ah1)
+                struct.pack_into("<f", raw, b + 0x84, new_t_ah2)
+                struct.pack_into("<f", raw, b + 0x88, new_cap)
+                struct.pack_into("<f", raw, b + 0xA8, new_c_nrm)
+                struct.pack_into("<f", raw, b + 0xAC, new_c_mul)
+
+            dst.write_bytes(xor_transform(bytes(raw)))
+            total += 1
+    return total
+
+
 def restore_ai_oem(game_root: Path) -> int:
     """Restore all 8 Data\\class_AI_*.bin files from !Backup_oem."""
     count = 0
