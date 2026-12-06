@@ -86,7 +86,7 @@ MINIMAP_CAVE_PATCH  = bytes.fromhex(
     "42 89 56 34 58 eb 2a 8b 56 34 83 fa 7e 73 22 02 44 24 08 "
     "8b 4e 38 88 04 11 8b 44 24 04 8b 4e 3c 89 04 91 "
     "8b 44 24 00 8b 4e 40 89 04 91 42 89 56 34 83 c4 0c "
-    "8b 56 34 8b 44 24 4c e9 1c ff ff ff"
+    "8b 56 34 8b 44 24 4c e9 1b ff ff ff"
 )
 
 # bamms.dll offsets
