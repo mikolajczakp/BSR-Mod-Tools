@@ -39,6 +39,23 @@ COLL_WRITE_PATCH    = bytes.fromhex(
     "ff 45 98 90"
 )
 
+# AI racing line out-of-bounds NULL crash fix (0x004223A8 on KZS/Zwolle):
+# Switching from a 6-AI-line track (e.g. Real80/EVMC) to KZS (1 AI line) or Zwolle (4 AI lines)
+# leaves Player1's ai_line_index (+0xF8) stale (1..4 >= num_ai_lines), causing all 5 ai_lines[]
+# lookups to return NULL instead of clamping to ai_lines[0]!
+AI_LINE_GUARD_SITES = [
+    (0x21790, bytes.fromhex("73 09 8b bc 91 c8 0d 00 00 eb 02 33 ff"),
+              bytes.fromhex("72 02 33 d2 8b bc 91 c8 0d 00 00 90 90")),
+    (0x218B7, bytes.fromhex("73 09 8b ac 93 c8 0d 00 00 eb 02 33 ed"),
+              bytes.fromhex("72 02 33 d2 8b ac 93 c8 0d 00 00 90 90")),
+    (0x21C4F, bytes.fromhex("73 0d 8b 8c 81 c8 0d 00 00 89 4c 24 3c eb 04 89 6c 24 3c"),
+              bytes.fromhex("72 02 33 c0 8b 8c 81 c8 0d 00 00 89 4c 24 3c 90 90 90 90")),
+    (0x21CEA, bytes.fromhex("73 09 8b bc 90 c8 0d 00 00 eb 02 33 ff"),
+              bytes.fromhex("72 02 33 d2 8b bc 90 c8 0d 00 00 90 90")),
+    (0x2234D, bytes.fromhex("73 09 8b 94 82 c8 0d 00 00 eb 02 33 d2"),
+              bytes.fromhex("72 02 33 c0 8b 94 82 c8 0d 00 00 90 90")),
+]
+
 # bamms.dll offsets
 OFF_BAMMS_SQRT_ERR  = 0x91D80   # Original: DB 2D 80 DE 10 10 (fld NaN -> Fortran M6201 crash)
 BAMMS_SQRT_ORIG     = bytes([0xDB, 0x2D, 0x80, 0xDE, 0x10, 0x10])
@@ -73,6 +90,7 @@ def read_status(game_root: Path) -> PatchStatus:
     coll_ok = (
         exe[OFF_COLL_READ:OFF_COLL_READ + len(COLL_READ_PATCH)] == COLL_READ_PATCH
         and exe[OFF_COLL_WRITE:OFF_COLL_WRITE + len(COLL_WRITE_PATCH)] == COLL_WRITE_PATCH
+        and all(exe[off:off + len(pat)] == pat for off, _orig, pat in AI_LINE_GUARD_SITES)
     )
     return PatchStatus(
         default_max_opp=exe[OFF_DEFAULT_MAX_OPP],
@@ -119,6 +137,13 @@ def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: in
         struct.pack_into("<I", buf, OFF_DATA_VSZ, 0x51FA0)
     buf[OFF_COLL_READ:OFF_COLL_READ + len(COLL_READ_PATCH)] = COLL_READ_PATCH
     buf[OFF_COLL_WRITE:OFF_COLL_WRITE + len(COLL_WRITE_PATCH)] = COLL_WRITE_PATCH
+
+    # Fix KZS/Zwolle stale ai_line_index NULL deref crash (0x004223A8)
+    for off, orig_b, patch_b in AI_LINE_GUARD_SITES:
+        cur = bytes(buf[off:off + len(orig_b)])
+        if cur not in (orig_b, patch_b):
+            raise ValueError(f"Nieoczekiwane bajty przy AI line guard @ 0x{off:X}")
+        buf[off:off + len(patch_b)] = patch_b
 
     exe_path.write_bytes(buf)
 

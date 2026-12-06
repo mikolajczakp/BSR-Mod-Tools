@@ -315,7 +315,18 @@ def expand_gridpos_to_32(meta_path: Path) -> int:
 
     m_s, m_e = mesh_offsets[tmpl_idx]
     tmpl_mesh = bytes(data[m_s:m_e])
-    tmpl_mat = bytes(data[mat_start + tmpl_idx * 24:mat_start + (tmpl_idx + 1) * 24])
+
+    # Walk exact variable-length material records (16-byte header + null-terminated name,
+    # e.g. 24 B for "default\0" on most tracks, 20 B for "mmm\0" on KZS and mixed on Zwolle!)
+    mat_recs: list[bytes] = []
+    mp = mat_start
+    while mp < foot_start:
+        z = data.index(b"\x00", mp + 16)
+        mat_recs.append(bytes(data[mp:z + 1]))
+        mp = z + 1
+    if mp != foot_start or len(mat_recs) != n_old:
+        raise ValueError(f"Material table mismatch: walked {len(mat_recs)} recs (expected {n_old}), end 0x{mp:X} != 0x{foot_start:X}")
+    tmpl_mat = mat_recs[tmpl_idx]
 
     # Name inside each 0x48 node record (starting at node_rec_start + i*0x48) is at offset +9 (0x56 - 0x4D = 9)
     name_rel = nodes[tmpl_idx][0] - tmpl_node_off
