@@ -5,6 +5,13 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from bsr_ai import (
+    AIDifficultyConfig,
+    PRESETS as AI_PRESETS,
+    apply_ai_difficulty,
+    read_ai_summary,
+    restore_ai_oem,
+)
 from bsr_crypto import decode_fs3_to_mp3, parse_language_bin
 from bsr_fsp import decode_fsp_to_rgba, fsp_to_tga, rgba_to_ppm, tga_to_fsp
 from bsr_materials import (
@@ -60,6 +67,7 @@ class BSRModSuite(tk.Tk):
         self._load_physics_ui()
         self._load_materials_ui()
         self._refresh_reverse_ui()
+        self._refresh_ai_status()
         self._refresh_patch_status()
         self._load_fsp_folder()
 
@@ -80,6 +88,7 @@ class BSRModSuite(tk.Tk):
         style.configure("Muted.TLabel", background=BG_CARD, foreground=FG_MUTED, font=("Segoe UI", 8))
         style.configure("Val.TLabel", background=BG_CARD, foreground="#78d2ff", font=("Segoe UI", 9, "bold"))
         style.configure("TCheckbutton", background=BG_CARD, foreground=FG_TEXT, font=("Segoe UI", 9))
+        style.configure("TRadiobutton", background=BG_CARD, foreground=FG_TEXT, font=("Segoe UI", 9))
         style.configure("TLabelframe", background=BG_CARD, foreground=FG_TEXT)
         style.configure("TLabelframe.Label", background=BG_CARD, foreground=ACCENT, font=("Segoe UI", 9, "bold"))
 
@@ -89,18 +98,21 @@ class BSRModSuite(tk.Tk):
 
         self.tab_phys = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_rev = ttk.Frame(self.nb, style="Card.TFrame")
+        self.tab_ai = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_mat = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_patch = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_dec = ttk.Frame(self.nb, style="Card.TFrame")
 
         self.nb.add(self.tab_phys, text="Fizyka Aut")
         self.nb.add(self.tab_rev, text="Tory Wstecz")
+        self.nb.add(self.tab_ai, text="Trudność AI")
         self.nb.add(self.tab_mat, text="Nawierzchnie")
         self.nb.add(self.tab_patch, text="Patche i Limity")
         self.nb.add(self.tab_dec, text="Dekoder Plików")
 
         self._build_physics_tab()
         self._build_reverse_tab()
+        self._build_ai_tab()
         self._build_materials_tab()
         self._build_patches_tab()
         self._build_decoder_tab()
@@ -550,9 +562,32 @@ class BSRModSuite(tk.Tk):
             style="Muted.TLabel"
         ).pack(anchor="w", padx=10, pady=(0, 10))
 
-        # Bamms.dll guard
+        # Bamms.dll guard + Minimap style
+        grp_mm = ttk.LabelFrame(self.tab_patch, text="Styl znaczników na minimapie (Big Scale Racing.exe + font_minimap.fsp)")
+        grp_mm.pack(fill="x", padx=14, pady=6)
+        self.minimap_mode_var = tk.StringVar(value="arrows")
+        mm_row = ttk.Frame(grp_mm, style="Card.TFrame")
+        mm_row.pack(fill="x", padx=10, pady=(8, 4))
+        ttk.Radiobutton(
+            mm_row, text="Strzałki 8-kierunkowe (obracające się!)",
+            variable=self.minimap_mode_var, value="arrows"
+        ).pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(
+            mm_row, text="Cyfry 1..31 z tłem",
+            variable=self.minimap_mode_var, value="numbers"
+        ).pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(
+            mm_row, text="Oryginał (1..9)",
+            variable=self.minimap_mode_var, value="oem"
+        ).pack(side="left")
+        ttk.Label(
+            grp_mm,
+            text="Kolory (w obu trybach): Zielony = Ty | Czerwony = Lider #1 | Żółty = przed Tobą | Niebieski = za Tobą | Biały/Ciemny = reszta AI.",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=10, pady=(0, 8))
+
         grp2 = ttk.LabelFrame(self.tab_patch, text="Stabilność silnika fizyki (bamms.dll)")
-        grp2.pack(fill="x", padx=14, pady=8)
+        grp2.pack(fill="x", padx=14, pady=6)
 
         self.sqrt_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
@@ -593,11 +628,11 @@ class BSRModSuite(tk.Tk):
             self.mins_var.set(max(10, min(120, st.endurance_minutes)))
             self.mins_lbl.configure(text=f"{st.endurance_minutes} min")
             self.sqrt_var.set(st.bamms_sqrt_guard)
+            self.minimap_mode_var.set(st.minimap_mode)
+            mm_lbl = {"arrows": "Strzałki 8-kier.", "numbers": "Cyfry 1..31 z tłem", "oem": "Oryginał"}.get(st.minimap_mode, st.minimap_mode)
             self.patch_status_var.set(
-                f"EXE: Limit AI = {st.default_max_opp} | "
-                f"HUD: {'32 auta (OK)' if st.hud_32_cars else 'Oryg. (12)'} | "
-                f"Kolizje >20 par: {'OCHRONA OK' if st.collision_guard else 'Brak (ryzyko 0x48431A)'} | "
-                f"20 MINS = {st.endurance_minutes}m\n"
+                f"EXE: Limit AI = {st.default_max_opp} | HUD: {'32 auta' if st.hud_32_cars else '12'} | "
+                f"Kolizje/AI-line: {'OK' if st.collision_guard else 'Brak'} | Minimapa: {mm_lbl} | 20 MINS = {st.endurance_minutes}m\n"
                 f"bamms: Ochrona sqrt DOMAIN error = {'WŁĄCZONA' if st.bamms_sqrt_guard else 'Wyłączona (oryginał)'}"
             )
         except Exception as e:
@@ -605,15 +640,133 @@ class BSRModSuite(tk.Tk):
 
     def _apply_patches_ui(self):
         try:
-            apply_exe_patches(self.game_root, self.opp_var.get(), self.mins_var.get())
+            mm_mode = self.minimap_mode_var.get()
+            apply_exe_patches(self.game_root, self.opp_var.get(), self.mins_var.get(), minimap_mode=mm_mode)
             apply_bamms_sqrt_guard(self.game_root, self.sqrt_var.get())
-            upgrade_minimap_font(self.game_root)
+            upgrade_minimap_font(self.game_root, mode=mm_mode)
             self._refresh_patch_status()
-            self.status_var.set("Patche EXE, bamms i font_minimap (dwucyfrowe tła) zapisane pomyślnie!")
+            self.status_var.set(f"Patche EXE, bamms i minimapa ({mm_mode}) zapisane pomyślnie!")
         except PermissionError:
             messagebox.showerror("Plik zablokowany", "Najpierw zamknij grę Big Scale Racing.exe!")
         except Exception as e:
             messagebox.showerror("Błąd", str(e))
+
+    # ---------------- TAB AI: DIFFICULTY LEVELS ----------------
+    def _build_ai_tab(self):
+        ttk.Label(
+            self.tab_ai,
+            text="Poziomy trudności AI (modyfikuje wszystkie 8 plików Data\\class_AI_*.bin — 312 kierowców na każdym torze):",
+            style="Muted.TLabel"
+        ).pack(anchor="w", padx=14, pady=(14, 8))
+
+        pre_grp = ttk.LabelFrame(self.tab_ai, text="Szybkie presety poziomu trudności (1 kliknięcie)")
+        pre_grp.pack(fill="x", padx=14, pady=6)
+        pre_row = ttk.Frame(pre_grp, style="Card.TFrame")
+        pre_row.pack(fill="x", padx=10, pady=10)
+        preset_colors = {
+            "easy": "#2d7d5e",
+            "normal": "#3d4254",
+            "hard": "#2b6cb0",
+            "expert": "#d35400",
+            "nightmare": "#c0392b",
+        }
+        for key, (label, _cfg) in AI_PRESETS.items():
+            tk.Button(
+                pre_row, text=label, bg=preset_colors.get(key, ACCENT), fg="white", relief="flat",
+                font=("Segoe UI", 9, "bold"), padx=10, pady=7,
+                command=lambda k=key: self._apply_ai_preset(k)
+            ).pack(side="left", fill="x", expand=True, padx=3)
+
+        tune_grp = ttk.LabelFrame(self.tab_ai, text="Własne dostrajanie parametrów AI")
+        tune_grp.pack(fill="x", padx=14, pady=8)
+
+        self.ai_thr_var = tk.DoubleVar(value=0.95)
+        self.ai_cor_var = tk.DoubleVar(value=1.08)
+        self.ai_brk_var = tk.DoubleVar(value=0.88)
+        self.ai_norb_var = tk.BooleanVar(value=True)
+
+        ai_specs = [
+            (self.ai_thr_var, "Min. limit gazu AI (OEM ~0.85):",           0.55, 1.00, 0.01, "{:.0%}"),
+            (self.ai_cor_var, "Prędkość AI w zakrętach (OEM 1.00x):",      0.75, 1.35, 0.02, "{:.2f}x"),
+            (self.ai_brk_var, "Dystans hamowania (mniej = później hamuje):", 0.60, 1.30, 0.02, "{:.2f}x"),
+        ]
+        sf = ttk.Frame(tune_grp, style="Card.TFrame")
+        sf.pack(fill="x", padx=10, pady=(8, 4))
+        for row, (var, label, vmin, vmax, res, fmt) in enumerate(ai_specs):
+            ttk.Label(sf, text=label, width=38).grid(row=row, column=0, sticky="w", pady=6)
+            val_lbl = ttk.Label(sf, text="", style="Val.TLabel", width=10, anchor="e")
+            val_lbl.grid(row=row, column=2, sticky="e", padx=(8, 0))
+
+            def _mk(v=var, lbl=val_lbl, f=fmt):
+                return lambda *_a: lbl.configure(text=f.format(v.get()))
+
+            cb = _mk()
+            var.trace_add("write", cb)
+            tk.Scale(
+                sf, variable=var, from_=vmin, to=vmax, resolution=res,
+                orient="horizontal", length=250, showvalue=False,
+                bg=BG_CARD, fg=FG_TEXT, troughcolor="#3a3f52",
+                activebackground=ACCENT, highlightthickness=0, bd=0,
+            ).grid(row=row, column=1, padx=6, pady=3)
+            cb()
+
+        ttk.Checkbutton(
+            tune_grp,
+            text="Wyłącz rubber-banding (AI NIE zwalnia sztucznie o 15-50%, gdy jest przed Tobą!)",
+            variable=self.ai_norb_var
+        ).pack(anchor="w", padx=10, pady=(6, 10))
+
+        st_grp = ttk.LabelFrame(self.tab_ai, text="Aktualny stan AI w grze (średnia na Real80)")
+        st_grp.pack(fill="x", padx=14, pady=6)
+        self.ai_status_var = tk.StringVar(value="")
+        ttk.Label(st_grp, textvariable=self.ai_status_var, foreground="#e0e696").pack(anchor="w", padx=10, pady=10)
+
+        btns = ttk.Frame(self.tab_ai, style="Card.TFrame")
+        btns.pack(fill="x", padx=14, pady=(12, 12))
+        tk.Button(
+            btns, text="Zastosuj własne ustawienia AI (8 torów)", bg=GREEN, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._apply_ai_custom
+        ).pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Button(
+            btns, text="Przywróć oryginalne AI (!Backup_oem)", bg=RED, fg="white", relief="flat",
+            font=("Segoe UI", 10, "bold"), pady=8, command=self._restore_ai_ui
+        ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+
+    def _refresh_ai_status(self):
+        info = read_ai_summary(self.game_root)
+        self.ai_status_var.set(
+            f"Śr. limit gazu: {info['throttle']:.0%}  |  Prędkość w zakrętach: {info['corner']:.2f}x  |  "
+            f"Gdy prowadzi (rubber-band): {info['ahead_corner']:.2f}x  |  Dystans hamowania: {info['brake']:.2f} m"
+        )
+
+    def _apply_ai_preset(self, key: str):
+        label, cfg = AI_PRESETS[key]
+        self.ai_thr_var.set(cfg.throttle_floor)
+        self.ai_cor_var.set(cfg.corner_scale)
+        self.ai_brk_var.set(cfg.brake_dist_mul)
+        self.ai_norb_var.set(cfg.disable_rubberband)
+        if key == "normal":
+            n = restore_ai_oem(self.game_root)
+        else:
+            n = apply_ai_difficulty(self.game_root, cfg)
+        self._refresh_ai_status()
+        self.status_var.set(f"Ustawiono poziom trudności AI: {label} ({n} plików class_AI_*.bin)!")
+
+    def _apply_ai_custom(self):
+        cfg = AIDifficultyConfig(
+            throttle_floor=self.ai_thr_var.get(),
+            corner_scale=self.ai_cor_var.get(),
+            brake_dist_mul=self.ai_brk_var.get(),
+            disable_rubberband=self.ai_norb_var.get(),
+        )
+        n = apply_ai_difficulty(self.game_root, cfg)
+        self._refresh_ai_status()
+        self.status_var.set(f"Zapisano własne parametry trudności AI w {n} plikach!")
+
+    def _restore_ai_ui(self):
+        n = restore_ai_oem(self.game_root)
+        self._refresh_ai_status()
+        self.status_var.set(f"Przywrócono oryginalne AI z !Backup_oem ({n} plików).")
 
     def _restore_binaries_ui(self):
         try:

@@ -1,6 +1,7 @@
 """Binary patches for Big Scale Racing.exe (v1.11 B) and bamms.dll."""
 
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import shutil
 import struct
@@ -88,6 +89,21 @@ MINIMAP_CAVE_PATCH  = bytes.fromhex(
     "8b 44 24 00 8b 4e 40 89 04 91 42 89 56 34 83 c4 0c "
     "8b 56 34 8b 44 24 4c e9 1b ff ff ff"
 )
+# 8-direction rotating minimap racing arrows cave @ 0x41B6CD (consts @ 0x41B8A0)
+MINIMAP_ARROW_CAVE  = bytes.fromhex(
+    "50 d9 44 24 1c d8 25 48 d4 4c 00 e8 53 34 08 00 "
+    "50 d9 44 24 24 d8 25 48 d4 4c 00 e8 43 34 08 00 "
+    "50 8b 0f 85 c9 74 39 8b 49 1c 85 c9 74 32 "
+    "d9 41 3c d8 4e 28 d9 41 38 d8 4e 24 "
+    "80 7e 18 00 75 08 d9 e0 d9 c9 d9 e0 d9 c9 d9 f3 "
+    "d8 0d a0 b8 41 00 d8 05 a4 b8 41 00 e8 08 34 08 00 "
+    "83 e0 07 eb 05 b8 06 00 00 00 "
+    "8b 56 34 83 fa 7e 73 22 02 44 24 08 8b 4e 38 88 04 11 "
+    "8b 44 24 04 8b 4e 3c 89 04 91 8b 44 24 00 8b 4e 40 89 04 91 "
+    "42 89 56 34 83 c4 0c 8b 56 34 8b 44 24 4c e9 47 ff ff ff"
+)
+OFF_ARROW_CONSTS    = 0x1B8A0
+ARROW_CONSTS_BYTES  = struct.pack("<ff", 4.0 / math.pi, 8.5)
 
 # bamms.dll offsets
 OFF_BAMMS_SQRT_ERR  = 0x91D80   # Original: DB 2D 80 DE 10 10 (fld NaN -> Fortran M6201 crash)
@@ -107,6 +123,7 @@ class PatchStatus:
     morecars_max_opp: int
     hud_32_cars: bool
     collision_guard: bool
+    minimap_mode: str  # "numbers", "arrows", or "oem"
     endurance_minutes: int
     bamms_sqrt_guard: bool
 
@@ -125,17 +142,30 @@ def read_status(game_root: Path) -> PatchStatus:
         and exe[OFF_COLL_WRITE:OFF_COLL_WRITE + len(COLL_WRITE_PATCH)] == COLL_WRITE_PATCH
         and all(exe[off:off + len(pat)] == pat for off, _orig, pat in AI_LINE_GUARD_SITES)
     )
+    if exe[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_PATCH)] == MINIMAP_HOOK_PATCH:
+        if exe[OFF_MINIMAP_CAVE:OFF_MINIMAP_CAVE + len(MINIMAP_ARROW_CAVE)] == MINIMAP_ARROW_CAVE:
+            mm_mode = "arrows"
+        else:
+            mm_mode = "numbers"
+    else:
+        mm_mode = "oem"
     return PatchStatus(
         default_max_opp=exe[OFF_DEFAULT_MAX_OPP],
         morecars_max_opp=exe[OFF_MORECARS_OPP],
         hud_32_cars=(ref1 == VA_HUD_CAVE_TABLE),
         collision_guard=coll_ok,
+        minimap_mode=mm_mode,
         endurance_minutes=mins,
         bamms_sqrt_guard=sqrt_ok,
     )
 
 
-def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: int) -> None:
+def apply_exe_patches(
+    game_root: Path,
+    max_opponents: int,
+    endurance_minutes: int,
+    minimap_mode: str = "numbers",
+) -> None:
     exe_path = game_root / "Big Scale Racing.exe"
     buf = bytearray(exe_path.read_bytes())
 
@@ -178,20 +208,32 @@ def apply_exe_patches(game_root: Path, max_opponents: int, endurance_minutes: in
             raise ValueError(f"Nieoczekiwane bajty przy AI line guard @ 0x{off:X}")
         buf[off:off + len(patch_b)] = patch_b
 
-    # Patch Minimap::Init & Minimap::Draw for full 2-digit opponent positions (1..99)
-    for off, orig_b, patch_b in MINIMAP_INIT_SITES:
-        cur = bytes(buf[off:off + len(orig_b)])
-        if cur not in (orig_b, patch_b):
-            raise ValueError(f"Nieoczekiwane bajty przy Minimap::Init @ 0x{off:X}")
-        buf[off:off + len(patch_b)] = patch_b
+    # Patch Minimap::Init & Minimap::Draw (2-digit numbers OR 8-direction rotating arrows OR OEM)
+    if minimap_mode == "oem":
+        orig_exe = (game_root / "!Backup_oem" / "Big Scale Racing.exe").read_bytes()
+        for off, orig_b, _patch_b in MINIMAP_INIT_SITES:
+            buf[off:off + len(orig_b)] = orig_b
+        buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_ORIG)] = MINIMAP_HOOK_ORIG
+        buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ORIG)] = MINIMAP_SKIP2_ORIG
+        buf[OFF_MINIMAP_CAVE:OFF_ARROW_CONSTS + 8] = orig_exe[OFF_MINIMAP_CAVE:OFF_ARROW_CONSTS + 8]
+    else:
+        for off, orig_b, patch_b in MINIMAP_INIT_SITES:
+            cur = bytes(buf[off:off + len(orig_b)])
+            if cur not in (orig_b, patch_b):
+                raise ValueError(f"Nieoczekiwane bajty przy Minimap::Init @ 0x{off:X}")
+            buf[off:off + len(patch_b)] = patch_b
 
-    if bytes(buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_ORIG)]) not in (MINIMAP_HOOK_ORIG, MINIMAP_HOOK_PATCH):
-        raise ValueError("Nieoczekiwane bajty przy Minimap::Draw hook")
-    if bytes(buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ORIG)]) not in (MINIMAP_SKIP2_ORIG, MINIMAP_SKIP2_PATCH):
-        raise ValueError("Nieoczekiwane bajty przy Minimap::Draw Loop 2")
-    buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_PATCH)] = MINIMAP_HOOK_PATCH
-    buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_PATCH)] = MINIMAP_SKIP2_PATCH
-    buf[OFF_MINIMAP_CAVE:OFF_MINIMAP_CAVE + len(MINIMAP_CAVE_PATCH)] = MINIMAP_CAVE_PATCH
+        if bytes(buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_ORIG)]) not in (MINIMAP_HOOK_ORIG, MINIMAP_HOOK_PATCH):
+            raise ValueError("Nieoczekiwane bajty przy Minimap::Draw hook")
+        if bytes(buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_ORIG)]) not in (MINIMAP_SKIP2_ORIG, MINIMAP_SKIP2_PATCH):
+            raise ValueError("Nieoczekiwane bajty przy Minimap::Draw Loop 2")
+        buf[OFF_MINIMAP_HOOK:OFF_MINIMAP_HOOK + len(MINIMAP_HOOK_PATCH)] = MINIMAP_HOOK_PATCH
+        buf[OFF_MINIMAP_SKIP2:OFF_MINIMAP_SKIP2 + len(MINIMAP_SKIP2_PATCH)] = MINIMAP_SKIP2_PATCH
+        if minimap_mode == "arrows":
+            buf[OFF_MINIMAP_CAVE:OFF_MINIMAP_CAVE + len(MINIMAP_ARROW_CAVE)] = MINIMAP_ARROW_CAVE
+            buf[OFF_ARROW_CONSTS:OFF_ARROW_CONSTS + 8] = ARROW_CONSTS_BYTES
+        else:
+            buf[OFF_MINIMAP_CAVE:OFF_MINIMAP_CAVE + len(MINIMAP_CAVE_PATCH)] = MINIMAP_CAVE_PATCH
 
     exe_path.write_bytes(buf)
 
@@ -211,18 +253,80 @@ _DIGIT_5X7 = [
 ]
 
 
-def upgrade_minimap_font(game_root: Path) -> list[Path]:
-    """Paint high-contrast solid pill backgrounds + bold digits into font_minimap.fsp (Maps_high & Maps_low)."""
-    # (y_top, bg_rgba, border_rgba, fg_rgba) matching exact 4Space red-bar bands:
-    row_styles = [
+def _make_arrow_bitmap(angle_deg: float) -> list[list[int]]:
+    """Generate crisp 9x11 racing dart arrow (0=empty, 1=outline, 2=fill) for screen angle_deg."""
+    rad = math.radians(angle_deg)
+    ca, sa = math.cos(rad), math.sin(rad)
+    poly = [(3.9, 0.0), (-3.1, 3.2), (-1.2, 0.0), (-3.1, -3.2)]
+
+    def pt_in_poly(px: float, py: float) -> bool:
+        inside = False
+        n = len(poly)
+        for i in range(n):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % n]
+            if ((y1 > py) != (y2 > py)) and (px < (x2 - x1) * (py - y1) / (y2 - y1 + 1e-9) + x1):
+                inside = not inside
+        return inside
+
+    fill = [[0] * 9 for _ in range(11)]
+    for ry in range(11):
+        for rx in range(9):
+            hits = 0
+            for sy in (-0.3, 0.0, 0.3):
+                for sx in (-0.3, 0.0, 0.3):
+                    dx = (rx + sx) - 4.0
+                    dy = (ry + sy) - 5.0
+                    lx = dx * ca + dy * sa
+                    ly = -dx * sa + dy * ca
+                    if pt_in_poly(lx, ly):
+                        hits += 1
+            if hits >= 4:
+                fill[ry][rx] = 2
+    out = [row[:] for row in fill]
+    for ry in range(11):
+        for rx in range(9):
+            if fill[ry][rx] == 0:
+                if any(
+                    0 <= ry + dy < 11 and 0 <= rx + dx < 9 and fill[ry + dy][rx + dx] == 2
+                    for dy in (-1, 0, 1)
+                    for dx in (-1, 0, 1)
+                    if (dx or dy)
+                ):
+                    out[ry][rx] = 1
+    return out
+
+
+def upgrade_minimap_font(game_root: Path, mode: str = "numbers") -> list[Path]:
+    """Update font_minimap.fsp (Maps_high & Maps_low) for 'numbers', 'arrows', or 'oem'."""
+    updated: list[Path] = []
+    if mode == "oem":
+        for sub in ("Maps_high", "Maps_low"):
+            src = game_root / "!Backup_oem" / "Data" / sub / "font_minimap.fsp"
+            dst = game_root / "Data" / sub / "font_minimap.fsp"
+            if src.exists():
+                shutil.copy2(src, dst)
+                updated.append(dst)
+        return updated
+
+    # (y_top, bg_or_fill, border_or_outline, digit_fg) matching exact 4Space red-bar bands:
+    row_styles_numbers = [
         (105, (20, 24, 34, 245),  (185, 195, 210, 255), (255, 255, 255, 255)),  # Other AI (dark badge + white)
         (93,  (22, 195, 70, 255), (225, 255, 230, 255), (0, 0, 0, 255)),        # Player (bright green + black)
         (81,  (30, 115, 245, 255),(195, 230, 255, 255), (255, 255, 255, 255)),  # Car behind (blue + white)
         (69,  (255, 200, 20, 255),(110, 75, 0, 255),    (0, 0, 0, 255)),        # Car ahead (gold + black)
         (57,  (225, 35, 45, 255), (255, 215, 215, 255), (255, 255, 255, 255)),  # Leader #1 (red + white)
     ]
+    # For arrows: (y_top, arrow_fill, arrow_outline)
+    row_styles_arrows = [
+        (105, (235, 240, 250, 255), (15, 18, 25, 255)),   # Other AI (crisp white dart + black outline)
+        (93,  (25, 220, 75, 255),   (0, 45, 10, 255)),    # Player (bright green dart + dark outline)
+        (81,  (45, 140, 255, 255),  (255, 255, 255, 255)),# Car behind (vibrant blue dart + white outline)
+        (69,  (255, 210, 25, 255),  (30, 20, 0, 255)),    # Car ahead (bright gold dart + dark outline)
+        (57,  (240, 35, 45, 255),   (255, 255, 255, 255)),# Leader #1 (bright red dart + white outline)
+    ]
+    arrow_bmps = [_make_arrow_bitmap(d * 45.0) for d in range(8)]
 
-    updated: list[Path] = []
     for sub in ("Maps_high", "Maps_low"):
         src = game_root / "!Backup_oem" / "Data" / sub / "font_minimap.fsp"
         dst = game_root / "Data" / sub / "font_minimap.fsp"
@@ -231,31 +335,44 @@ def upgrade_minimap_font(game_root: Path) -> list[Path]:
         w, h, _fmt, rgba_bytes = decode_fsp_to_rgba(src)
         px = bytearray(rgba_bytes)
 
-        for y0, bg, border, fg in row_styles:
-            for d in range(10):
-                x0 = d * 10 + 1  # Keep red delimiter bar at x = d*10 untouched!
-                # Paint 9x11 solid badge inside [x0..x0+8, y0..y0+10]
-                for ry in range(11):
-                    yy = y0 + ry
-                    is_tb = (ry == 0 or ry == 10)
-                    for rx in range(9):
-                        xx = x0 + rx
-                        col = border if is_tb else bg
-                        off = (yy * w + xx) * 4
-                        px[off:off + 4] = bytes(col)
-                # Paint crisp 5x7 bold digit centered at (x0+2, y0+2).
-                # Note: BSR .fsp font textures are stored bottom-up relative to screen Y,
-                # so we write each glyph vertically flipped (matching OEM font_minimap.fsp)!
-                glyph = _DIGIT_5X7[d]
-                for gy, row_str in enumerate(reversed(glyph)):
-                    yy = y0 + 2 + gy
-                    for gx, ch in enumerate(row_str):
-                        if ch == "1":
-                            xx = x0 + 2 + gx
+        if mode == "arrows":
+            for y0, fill_c, out_c in row_styles_arrows:
+                for d in range(10):
+                    x0 = d * 10 + 1
+                    bmp = arrow_bmps[d % 8]
+                    # Vertically flipped for BSR bottom-up .fsp font texture
+                    for ry, row_vals in enumerate(reversed(bmp)):
+                        yy = y0 + ry
+                        for rx, v in enumerate(row_vals):
+                            xx = x0 + rx
                             off = (yy * w + xx) * 4
-                            px[off:off + 4] = bytes(fg)
+                            if v == 2:
+                                px[off:off + 4] = bytes(fill_c)
+                            elif v == 1:
+                                px[off:off + 4] = bytes(out_c)
+                            else:
+                                px[off:off + 4] = b"\x00\x00\x00\x00"
+        else:
+            for y0, bg, border, fg in row_styles_numbers:
+                for d in range(10):
+                    x0 = d * 10 + 1  # Keep red delimiter bar at x = d*10 untouched!
+                    for ry in range(11):
+                        yy = y0 + ry
+                        is_tb = (ry == 0 or ry == 10)
+                        for rx in range(9):
+                            xx = x0 + rx
+                            col = border if is_tb else bg
+                            off = (yy * w + xx) * 4
+                            px[off:off + 4] = bytes(col)
+                    glyph = _DIGIT_5X7[d]
+                    for gy, row_str in enumerate(reversed(glyph)):
+                        yy = y0 + 2 + gy
+                        for gx, ch in enumerate(row_str):
+                            if ch == "1":
+                                xx = x0 + 2 + gx
+                                off = (yy * w + xx) * 4
+                                px[off:off + 4] = bytes(fg)
 
-        # Write 32-bit uncompressed top-down TGA and encode back using exact original FSO/FSP format!
         tga_hdr = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 32, 0x28)
         bgra = bytearray(w * h * 4)
         for i in range(0, w * h * 4, 4):
