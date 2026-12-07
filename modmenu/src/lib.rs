@@ -276,7 +276,7 @@ const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
 const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
 const VA_RACE_REMOVE_PLAYER: usize = 0x0045_3C50;
 const VA_PLAYER_SET_FINISHED: usize = 0x0042_3B30;
-const VA_APP_OPEN_IN_GAME_MENU: usize = 0x0043_D9A0;
+const VA_APP_SHOW_RACE_RESULTS: usize = 0x0043_E950;
 const VA_APP_TRIGGER_EVENT: usize = 0x0044_0290;
 const VA_CUR_CAR_PHYSICS: usize = 0x0051_6178;
 const VA_HUD_DRAW: usize = 0x0045_8980;
@@ -820,7 +820,7 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
 
 type RaceRemovePlayerFn = unsafe extern "fastcall" fn(usize, usize, usize);
 type PlayerSetFinishedFn = unsafe extern "fastcall" fn(usize, usize);
-type AppOpenMenuFn = unsafe extern "fastcall" fn(usize, usize, u32);
+type AppShowResultsFn = unsafe extern "fastcall" fn(usize, usize);
 type AppTriggerEventFn = unsafe extern "fastcall" fn(usize, usize, u32, usize, u32);
 type HudDrawFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
 
@@ -831,10 +831,7 @@ unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, _cp_mgr: usize,
     *((race + 0x910) as *mut u32) = 0;
     *((race + 0x90C) as *mut f32) = 0.0;
 
-    // NOTE: Do NOT force [cp_entry + 0xA8] = 1 for all cars (that resets finish_time=0 and puts Player1 at P1!).
-    // Keeping existing live positions [cp_entry + 0xA4] lets PopulateRaceResults show exact P1 on win & exact P<N> on loss!
-
-    // Switch remaining cars to post-finish autopilot (same as crossing finish line at 0x4560C9)
+    // Switch remaining cars to post-finish autopilot (0x4560C9) while preserving exact live positions [cp_entry+0xA4]!
     let set_fin: PlayerSetFinishedFn = std::mem::transmute(VA_PLAYER_SET_FINISHED);
     let num_cars = safe_read_u32(race + 0x930).unwrap_or(0).min(32) as usize;
     for i in 0..num_cars {
@@ -860,9 +857,10 @@ unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, _cp_mgr: usize,
                 trig(app as usize, 0, 12, p1_obj, 1); // Winner finish sound / fanfare
             }
             trig(app as usize, 0, 9, 0, 0); // All cars finished event
-            // Immediately pop up the native RACE RESULTS menu with mouse cursor (no ESC press needed!)
-            let open_menu: AppOpenMenuFn = std::mem::transmute(VA_APP_OPEN_IN_GAME_MENU);
-            open_menu(app as usize, 0, 0);
+            // Call native GameApp::ShowRaceResults (0x0043E950) — same exact call as 0x453D77 ([Race+0xCB4])!
+            // Populates RACE RESULTS (menu 0x16) with exact live positions and displays it immediately (no ESC needed)!
+            let show_results: AppShowResultsFn = std::mem::transmute(VA_APP_SHOW_RACE_RESULTS);
+            show_results(app as usize, 0);
         }
     }
 }
