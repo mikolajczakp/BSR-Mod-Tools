@@ -276,6 +276,7 @@ const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
 const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
 const VA_RACE_REMOVE_PLAYER: usize = 0x0045_3C50;
 const VA_PLAYER_SET_FINISHED: usize = 0x0042_3B30;
+const VA_APP_OPEN_IN_GAME_MENU: usize = 0x0043_D9A0;
 const VA_APP_TRIGGER_EVENT: usize = 0x0044_0290;
 const VA_CUR_CAR_PHYSICS: usize = 0x0051_6178;
 const VA_HUD_DRAW: usize = 0x0045_8980;
@@ -819,31 +820,19 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
 
 type RaceRemovePlayerFn = unsafe extern "fastcall" fn(usize, usize, usize);
 type PlayerSetFinishedFn = unsafe extern "fastcall" fn(usize, usize);
+type AppOpenMenuFn = unsafe extern "fastcall" fn(usize, usize, u32);
 type AppTriggerEventFn = unsafe extern "fastcall" fn(usize, usize, u32, usize, u32);
 type HudDrawFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
 
-unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, cp_mgr: usize, player_won: bool) {
+unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, _cp_mgr: usize, player_won: bool) {
     if race < 0x10000 {
         return;
     }
     *((race + 0x910) as *mut u32) = 0;
     *((race + 0x90C) as *mut f32) = 0.0;
 
-    // Mark all remaining checkpoint entries finished
-    if cp_mgr >= 0x10000 {
-        let cp_count = safe_read_u32(cp_mgr + 0x0C).unwrap_or(0).min(32) as usize;
-        if let Some(arr) = safe_read_u32(cp_mgr + 0x14) {
-            if arr >= 0x10000 {
-                for i in 0..cp_count {
-                    if let Some(entry) = safe_read_u32(arr as usize + i * 4) {
-                        if entry >= 0x10000 {
-                            *((entry as usize + 0xA8) as *mut u8) = 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // NOTE: Do NOT force [cp_entry + 0xA8] = 1 for all cars (that resets finish_time=0 and puts Player1 at P1!).
+    // Keeping existing live positions [cp_entry + 0xA4] lets PopulateRaceResults show exact P1 on win & exact P<N> on loss!
 
     // Switch remaining cars to post-finish autopilot (same as crossing finish line at 0x4560C9)
     let set_fin: PlayerSetFinishedFn = std::mem::transmute(VA_PLAYER_SET_FINISHED);
@@ -870,7 +859,10 @@ unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, cp_mgr: usize, 
             if player_won && p1_obj >= 0x10000 {
                 trig(app as usize, 0, 12, p1_obj, 1); // Winner finish sound / fanfare
             }
-            trig(app as usize, 0, 9, 0, 0); // All cars finished -> native results / podium screen!
+            trig(app as usize, 0, 9, 0, 0); // All cars finished event
+            // Immediately pop up the native RACE RESULTS menu with mouse cursor (no ESC press needed!)
+            let open_menu: AppOpenMenuFn = std::mem::transmute(VA_APP_OPEN_IN_GAME_MENU);
+            open_menu(app as usize, 0, 0);
         }
     }
 }
