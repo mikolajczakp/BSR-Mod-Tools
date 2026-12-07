@@ -274,7 +274,11 @@ const VA_SR_AFTER_TRACK: usize = 0x0043_1D01;
 const VA_SR_AFTER_OPP: usize = 0x0043_1E02;
 const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
 const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
-const VA_RACE_REMOVE_PLAYER: usize = 0x0045_3C50;
+const VA_CP_UPDATE_POS: usize = 0x0044_FF30;
+const VA_CALL_CP_UPDATE_POS: usize = 0x0045_3ED8;
+const VA_COLL_REMOVE_BODY: usize = 0x0048_2AAE;
+const VA_CAR_SET_PHYS_ENABLED: usize = 0x0040_3640;
+const VA_CAR_STOP_AUDIO: usize = 0x0040_4CD0;
 const VA_PLAYER_SET_FINISHED: usize = 0x0042_3B30;
 const VA_APP_SHOW_RACE_RESULTS: usize = 0x0043_E950;
 const VA_APP_TRIGGER_EVENT: usize = 0x0044_0290;
@@ -348,6 +352,11 @@ struct EliminatorState {
     banner_until_sec: f32,
     last_elapsed_sec: f32,
     go_logged: bool,
+    // Ordered list of eliminated (cp_entry, car, locked_pos)
+    eliminated_entries: Vec<(usize, usize, u32)>,
+    eliminated_entry_set: HashSet<usize>,
+    // Frozen final standings for RACE RESULTS + 3D PODIUM: (cp_entry, pos, finish_time, laps)
+    final_standings: Vec<(usize, u32, f32, u32)>,
     eliminated_models: HashSet<usize>,
     player_out: bool,
     player_won: bool,
@@ -364,6 +373,9 @@ impl Default for EliminatorState {
             banner_until_sec: 0.0,
             last_elapsed_sec: 0.0,
             go_logged: false,
+            eliminated_entries: Vec::new(),
+            eliminated_entry_set: HashSet::new(),
+            final_standings: Vec::new(),
             eliminated_models: HashSet::new(),
             player_out: false,
             player_won: false,
@@ -818,20 +830,129 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
     0
 }
 
-type RaceRemovePlayerFn = unsafe extern "fastcall" fn(usize, usize, usize);
+type CpUpdatePosFn = unsafe extern "fastcall" fn(usize, usize, f32);
+type CollRemoveBodyFn = unsafe extern "fastcall" fn(usize, usize, usize);
+type CarSetPhysEnabledFn = unsafe extern "fastcall" fn(usize, usize, u32);
+type CarStopAudioFn = unsafe extern "fastcall" fn(usize, usize);
+type CarPhysSetTransformFn = unsafe extern "fastcall" fn(usize, usize, *const [f32; 3], *const [f32; 9]);
 type PlayerSetFinishedFn = unsafe extern "fastcall" fn(usize, usize);
 type AppShowResultsFn = unsafe extern "fastcall" fn(usize, usize);
 type AppTriggerEventFn = unsafe extern "fastcall" fn(usize, usize, u32, usize, u32);
 type HudDrawFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
 
-unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, _cp_mgr: usize, player_won: bool) {
+fn play_beep_async(freq: u32, dur: u32) {
+    thread::spawn(move || unsafe {
+        Beep(freq, dur);
+    });
+}
+
+/// Hide an eliminated AI car off-track without destroying its 3D model / Car object,
+/// so it vanishes from track, collisions, audio & minimap while staying intact for RACE RESULTS & 3D PODIUM!
+unsafe fn hide_eliminated_car(race: usize, car: usize) {
+    if car < 0x10000 {
+        return;
+    }
+    let phys = safe_read_u32(car + 0xC8).unwrap_or(0) as usize;
+    // 1. Remove from CollisionWorld so live cars can never hit it
+    if phys >= 0x10000 && race >= 0x10000 {
+        if let Some(cw) = safe_read_u32(race + 0x664) {
+            if cw >= 0x10000 {
+                let rem_body: CollRemoveBodyFn = std::mem::transmute(VA_COLL_REMOVE_BODY);
+                rem_body(cw as usize, 0, phys);
+            }
+        }
+    }
+    // 2. Teleport CarPhysics far below/off the track (same vtable+0x68 method used by Podium!)
+    if phys >= 0x10000 {
+        if let Some(vt) = safe_read_u32(phys) {
+            if vt >= 0x10000 {
+                let set_xf: CarPhysSetTransformFn = std::mem::transmute(*((vt as usize + 0x68) as *const usize));
+                let park_pos: [f32; 3] = [-5000.0, -200.0, -5000.0];
+                let id_rot: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                set_xf(phys, 0, &park_pos, &id_rot);
+            }
+        }
+    }
+    // 3. Disable physics simulation & engine audio (Podium re-positions & shows top 3 cleanly!)
+    let set_phys: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_SET_PHYS_ENABLED);
+    set_phys(car, 0, 0);
+    let stop_audio: CarStopAudioFn = std::mem::transmute(VA_CAR_STOP_AUDIO);
+    stop_audio(car, 0);
+}
+
+unsafe fn apply_final_standings(standings: &[(usize, u32, f32, u32)]) {
+    for &(entry, pos, finish_time, laps) in standings {
+        if entry >= 0x10000 && IsBadReadPtr(entry as *const c_void, 0xB0) == 0 {
+            *((entry + 0x0C) as *mut f32) = finish_time;
+            *((entry + 0x14) as *mut u32) = laps;
+            *((entry + 0xA4) as *mut u32) = pos;
+            *((entry + 0xA8) as *mut u8) = 1; // finished = true (required by PopulateRaceResults @ 0x43EBAD!)
+        }
+    }
+}
+
+/// Hook on CheckpointMgr::UpdatePositions (0x00453ED8 -> 0x0044FF30):
+/// Keeps eliminated cars locked at bottom positions (active+1..total) during the race,
+/// and locks exact final standings once Eliminator finishes so neither RACE RESULTS nor PODIUM ever reshuffles!
+unsafe extern "fastcall" fn hook_cp_update_pos(cp_mgr: usize, _edx: usize, dt: f32) {
+    let orig: CpUpdatePosFn = std::mem::transmute(VA_CP_UPDATE_POS);
+    orig(cp_mgr, 0, dt);
+
+    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) != 2 || cp_mgr < 0x10000 {
+        return;
+    }
+    let Some(lock) = ELIM_STATE.get() else { return };
+    let Ok(st) = lock.lock() else { return };
+    if st.race == 0 {
+        return;
+    }
+
+    if !st.final_standings.is_empty() {
+        apply_final_standings(&st.final_standings);
+        return;
+    }
+
+    if st.eliminated_entries.is_empty() {
+        return;
+    }
+
+    let cp_count = safe_read_u32(cp_mgr + 0x0C).unwrap_or(0).min(32) as usize;
+    let Some(arr_u32) = safe_read_u32(cp_mgr + 0x14) else { return };
+    if arr_u32 < 0x10000 || cp_count == 0 {
+        return;
+    }
+    let mut alive: Vec<(usize, u32)> = Vec::with_capacity(cp_count);
+    for i in 0..cp_count {
+        if let Some(e_u32) = safe_read_u32(arr_u32 as usize + i * 4) {
+            let e = e_u32 as usize;
+            if e >= 0x10000 && !st.eliminated_entry_set.contains(&e) {
+                let p = safe_read_u32(e + 0xA4).unwrap_or(99);
+                alive.push((e, p));
+            }
+        }
+    }
+    alive.sort_by_key(|&(_, p)| p);
+    for (idx, &(e, _)) in alive.iter().enumerate() {
+        *((e + 0xA4) as *mut u32) = (idx + 1) as u32;
+    }
+    for &(e, _, locked_pos) in &st.eliminated_entries {
+        if e >= 0x10000 && IsBadReadPtr(e as *const c_void, 0xB0) == 0 {
+            *((e + 0xA4) as *mut u32) = locked_pos;
+        }
+    }
+}
+
+unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, standings: &[(usize, u32, f32, u32)], player_won: bool) {
     if race < 0x10000 {
         return;
     }
     *((race + 0x910) as *mut u32) = 0;
     *((race + 0x90C) as *mut f32) = 0.0;
 
-    // Switch remaining cars to post-finish autopilot (0x4560C9) while preserving exact live positions [cp_entry+0xA4]!
+    // 1. Lock exact standings (pos 1..N, finished=1, times, laps) BEFORE ShowRaceResults & Podium!
+    apply_final_standings(standings);
+
+    // 2. Switch remaining cars to post-finish autopilot (0x4560C9)
     let set_fin: PlayerSetFinishedFn = std::mem::transmute(VA_PLAYER_SET_FINISHED);
     let num_cars = safe_read_u32(race + 0x930).unwrap_or(0).min(32) as usize;
     for i in 0..num_cars {
@@ -842,7 +963,7 @@ unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, _cp_mgr: usize,
         }
     }
 
-    // Transition Race into native RACE_STATE_FINISHED (6) and fire GameApp finish events (0x456090..0x456111)
+    // 3. Transition Race into native RACE_STATE_FINISHED (6) and fire GameApp finish events
     *((race + 0x914) as *mut u32) = num_cars as u32;
     *((race + 0xCB5) as *mut u8) = 1;
     *((race + 0xCB6) as *mut u8) = 1;
@@ -854,21 +975,15 @@ unsafe fn finish_eliminator_race_now(race: usize, p1_obj: usize, _cp_mgr: usize,
         if app >= 0x10000 {
             let trig: AppTriggerEventFn = std::mem::transmute(VA_APP_TRIGGER_EVENT);
             if player_won && p1_obj >= 0x10000 {
-                trig(app as usize, 0, 12, p1_obj, 1); // Winner finish sound / fanfare
+                trig(app as usize, 0, 12, p1_obj, 1); // Winner fanfare
             }
             trig(app as usize, 0, 9, 0, 0); // All cars finished event
-            // Call native GameApp::ShowRaceResults (0x0043E950) — same exact call as 0x453D77 ([Race+0xCB4])!
-            // Populates RACE RESULTS (menu 0x16) with exact live positions and displays it immediately (no ESC needed)!
+            // Re-apply standings right before PopulateRaceResults just in case
+            apply_final_standings(standings);
             let show_results: AppShowResultsFn = std::mem::transmute(VA_APP_SHOW_RACE_RESULTS);
             show_results(app as usize, 0);
         }
     }
-}
-
-fn play_beep_async(freq: u32, dur: u32) {
-    thread::spawn(move || unsafe {
-        Beep(freq, dur);
-    });
 }
 
 unsafe fn read_player_name(player: usize) -> String {
@@ -879,17 +994,6 @@ unsafe fn read_player_name(player: usize) -> String {
     let len = bytes.iter().position(|&b| b == 0).unwrap_or(24);
     let s = std::str::from_utf8(&bytes[..len]).unwrap_or("AI").trim();
     if s.is_empty() { "AI".to_string() } else { s.to_ascii_uppercase() }
-}
-
-unsafe fn player_in_race_list(race: usize, player: usize) -> bool {
-    let Some(num_cars) = safe_read_u32(race + 0x930) else { return false };
-    let n = (num_cars as usize).min(32);
-    for i in 0..n {
-        if safe_read_u32(race + 0x1800 + i * 4) == Some(player as u32) {
-            return true;
-        }
-    }
-    false
 }
 
 unsafe fn reset_eliminator(race: usize, total_cars: usize) {
@@ -907,6 +1011,9 @@ unsafe fn reset_eliminator(race: usize, total_cars: usize) {
             banner_until_sec: 0.0,
             last_elapsed_sec: 0.0,
             go_logged: false,
+            eliminated_entries: Vec::new(),
+            eliminated_entry_set: HashSet::new(),
+            final_standings: Vec::new(),
             eliminated_models: HashSet::new(),
             player_out: false,
             player_won: false,
@@ -941,11 +1048,12 @@ unsafe fn tick_eliminator_frame(race: usize) {
     let p1_obj = PLAYER1_OBJ.load(Ordering::Relaxed);
     let p1_md = PLAYER1_MODEL_DATA.load(Ordering::Relaxed);
 
-    // Decide elimination while holding lock, then release lock BEFORE calling Race::RemovePlayer / Finish!
-    let mut to_remove_player: usize = 0;
+    let mut car_to_hide: usize = 0;
+    let mut cars_to_restore: Vec<usize> = Vec::new();
     let mut trigger_finish_now = false;
     let mut won_flag = false;
     let mut race_done = false;
+    let mut standings_snapshot: Vec<(usize, u32, f32, u32)> = Vec::new();
     {
         let lock = ELIM_STATE.get_or_init(|| Mutex::new(EliminatorState::default()));
         let Ok(mut st) = lock.lock() else { return };
@@ -954,23 +1062,31 @@ unsafe fn tick_eliminator_frame(race: usize) {
         }
         // Detect mid-race Restart (elapsed clock jumped back to 0)
         if elapsed + 1.0 < st.last_elapsed_sec {
+            for &(_, car, _) in &st.eliminated_entries {
+                cars_to_restore.push(car);
+            }
             st.next_elim_sec = 20.0;
             st.banner_until_sec = 0.0;
             st.player_out = false;
             st.player_won = false;
             st.finish_triggered = false;
+            st.eliminated_entries.clear();
+            st.eliminated_entry_set.clear();
+            st.final_standings.clear();
             st.eliminated_models.clear();
             st.last_banner.clear();
             st.total_cars = cp_count;
+            st.active_cars = cp_count;
             st.go_logged = false;
         }
         st.last_elapsed_sec = elapsed;
-        st.active_cars = cp_count;
+        let alive_now = cp_count.saturating_sub(st.eliminated_entries.len());
+        st.active_cars = alive_now;
 
         if elapsed >= 0.5 && !st.go_logged {
             st.go_logged = true;
             log_debug(&format!(
-                "[Eliminator] Race GO! elapsed={:.2}s active={} first_elim={:.1}s",
+                "[Eliminator] Race GO! elapsed={:.2}s cars={} first_elim={:.1}s",
                 elapsed, cp_count, st.next_elim_sec
             ));
         }
@@ -978,102 +1094,139 @@ unsafe fn tick_eliminator_frame(race: usize) {
         if st.player_won || st.player_out {
             race_done = true;
         } else if elapsed >= 0.5 && elapsed >= st.next_elim_sec {
-            if cp_count <= 1 {
-                st.player_won = !st.player_out;
+            // Collect all currently ALIVE entries sorted by live race position [entry + 0xA4]
+            let mut alive_list: Vec<(usize, usize, usize, u32, u32)> = Vec::with_capacity(cp_count);
+            for i in 0..cp_count {
+                let Some(entry_u32) = safe_read_u32(entries_arr_u32 as usize + i * 4) else { continue };
+                let entry = entry_u32 as usize;
+                if entry < 0x10000 || st.eliminated_entry_set.contains(&entry) {
+                    continue;
+                }
+                let Some(car_u32) = safe_read_u32(entry) else { continue };
+                let car = car_u32 as usize;
+                if car < 0x10000 {
+                    continue;
+                }
+                let Some(pl_u32) = safe_read_u32(car + 0x0C) else { continue };
+                let pl = pl_u32 as usize;
+                if pl < 0x10000 {
+                    continue;
+                }
+                let pos = safe_read_u32(entry + 0xA4).unwrap_or(99);
+                let laps = safe_read_u32(entry + 0x14).unwrap_or(1);
+                alive_list.push((entry, car, pl, pos, laps));
+            }
+            alive_list.sort_by_key(|&(_, _, _, pos, _)| pos);
+
+            let build_final_standings = |alive_sorted: &[(usize, usize, usize, u32, u32)],
+                                         elim_hist: &[(usize, usize, u32)],
+                                         now_sec: f32|
+             -> Vec<(usize, u32, f32, u32)> {
+                let leader_laps = alive_sorted.first().map(|x| x.4).unwrap_or(1).max(1);
+                let mut out = Vec::with_capacity(alive_sorted.len() + elim_hist.len());
+                // 1. Live cars in exact order at finish moment (pos 1..alive_sorted.len())
+                for (idx, &(entry, _, _, _, _)) in alive_sorted.iter().enumerate() {
+                    let pos = (idx + 1) as u32;
+                    let t = now_sec + (idx as f32) * 0.6;
+                    out.push((entry, pos, t, leader_laps));
+                }
+                // 2. Previously eliminated cars in reverse elimination order (most recently out first!)
+                for &(entry, _, locked_pos) in elim_hist.iter().rev() {
+                    let rank_idx = locked_pos.saturating_sub(1) as f32;
+                    let t = now_sec + rank_idx * 1.25;
+                    out.push((entry, locked_pos, t, leader_laps));
+                }
+                out
+            };
+
+            if alive_list.len() <= 1 {
+                st.player_won = true;
                 st.last_banner = "ELIMINATOR WINNER!".to_string();
                 st.banner_until_sec = elapsed + 120.0;
                 race_done = true;
                 if !st.finish_triggered {
+                    st.final_standings = build_final_standings(&alive_list, &st.eliminated_entries, elapsed);
+                    standings_snapshot = st.final_standings.clone();
                     st.finish_triggered = true;
                     trigger_finish_now = true;
                     won_flag = true;
                 }
                 play_beep_async(1046, 160);
             } else {
-                // Find live car in CheckpointMgr with WORST (highest) race position [entry + 0xA4]
-                let mut worst_pos = 0u32;
-                let mut worst_player = 0usize;
-                let mut worst_phys = 0usize;
-                for i in 0..cp_count {
-                    let Some(entry_u32) = safe_read_u32(entries_arr_u32 as usize + i * 4) else { continue };
-                    let entry = entry_u32 as usize;
-                    if entry < 0x10000 {
-                        continue;
-                    }
-                    let Some(car_u32) = safe_read_u32(entry) else { continue };
-                    if car_u32 < 0x10000 {
-                        continue;
-                    }
-                    let Some(pl_u32) = safe_read_u32(car_u32 as usize + 0x0C) else { continue };
-                    let pl = pl_u32 as usize;
-                    if pl < 0x10000 {
-                        continue;
-                    }
-                    let pos = safe_read_u32(entry + 0xA4).unwrap_or(0);
-                    if pos >= worst_pos {
-                        worst_pos = pos;
-                        worst_player = pl;
-                        worst_phys = resolve_player_phys(pl);
-                    }
-                }
+                // Worst live car is the LAST element in alive_list!
+                let (worst_entry, worst_car, worst_player, _, _) = *alive_list.last().unwrap();
+                let worst_phys = resolve_player_phys(worst_player);
+                let p1_phys = PLAYER1_PHYS.load(Ordering::Relaxed);
+                let is_p1 = (p1_obj != 0 && worst_player == p1_obj) || (p1_phys != 0 && worst_phys == p1_phys);
+                let elim_pos = alive_list.len() as u32;
+                let remaining = alive_list.len().saturating_sub(1);
 
-                if worst_player == 0 {
-                    st.next_elim_sec = elapsed + 15.0;
+                if is_p1 {
+                    // Player1 lost at position `elim_pos`! Build exact full standings with leaders at 1..elim_pos-1, Player1 at elim_pos!
+                    st.player_out = true;
+                    if p1_md != 0 {
+                        st.eliminated_models.insert(p1_md);
+                    }
+                    st.last_banner = format!("ELIMINATED! FINISHED P{}", elim_pos);
+                    st.banner_until_sec = elapsed + 120.0;
+                    race_done = true;
+                    if !st.finish_triggered {
+                        st.final_standings = build_final_standings(&alive_list, &st.eliminated_entries, elapsed);
+                        standings_snapshot = st.final_standings.clone();
+                        st.finish_triggered = true;
+                        trigger_finish_now = true;
+                        won_flag = false;
+                    }
+                    play_beep_async(260, 220);
                 } else {
-                    let p1_phys = PLAYER1_PHYS.load(Ordering::Relaxed);
-                    let is_p1 = (p1_obj != 0 && worst_player == p1_obj) || (p1_phys != 0 && worst_phys == p1_phys);
-                    let remaining = cp_count.saturating_sub(1);
-                    if is_p1 {
-                        st.player_out = true;
-                        if p1_md != 0 {
-                            st.eliminated_models.insert(p1_md);
-                        }
-                        st.last_banner = format!("ELIMINATED! FINISHED P{}", cp_count);
+                    let driver = read_player_name(worst_player);
+                    st.eliminated_entries.push((worst_entry, worst_car, elim_pos));
+                    st.eliminated_entry_set.insert(worst_entry);
+                    car_to_hide = worst_car;
+                    alive_list.pop();
+                    st.active_cars = remaining;
+
+                    if remaining <= 1 {
+                        st.player_won = true;
+                        st.last_banner = "ELIMINATOR WINNER!".to_string();
                         st.banner_until_sec = elapsed + 120.0;
                         race_done = true;
                         if !st.finish_triggered {
+                            st.final_standings = build_final_standings(&alive_list, &st.eliminated_entries, elapsed);
+                            standings_snapshot = st.final_standings.clone();
                             st.finish_triggered = true;
                             trigger_finish_now = true;
-                            won_flag = false;
+                            won_flag = true;
                         }
-                        play_beep_async(260, 220);
+                        play_beep_async(1046, 160);
                     } else {
-                        let driver = read_player_name(worst_player);
-                        if player_in_race_list(race, worst_player) {
-                            to_remove_player = worst_player;
-                        }
-                        st.active_cars = remaining;
-                        if remaining <= 1 {
-                            st.player_won = true;
-                            st.last_banner = "ELIMINATOR WINNER!".to_string();
-                            st.banner_until_sec = elapsed + 120.0;
-                            race_done = true;
-                            if !st.finish_triggered {
-                                st.finish_triggered = true;
-                                trigger_finish_now = true;
-                                won_flag = true;
-                            }
-                            play_beep_async(1046, 160);
-                        } else {
-                            st.last_banner = format!("OUT: {} (P{})!  {} LEFT", driver, cp_count, remaining);
-                            st.banner_until_sec = elapsed + 3.5;
-                            st.next_elim_sec = elapsed + 15.0;
-                            play_beep_async(520, 50);
-                        }
+                        st.last_banner = format!("OUT: {} (P{})!  {} LEFT", driver, elim_pos, remaining);
+                        st.banner_until_sec = elapsed + 3.5;
+                        st.next_elim_sec = elapsed + 15.0;
+                        play_beep_async(520, 50);
                     }
                 }
             }
         }
     }
 
-    // Call native Race::RemovePlayer first (if last AI was eliminated), then trigger instant finish if won/lost!
-    if to_remove_player != 0 {
-        let remove_fn: RaceRemovePlayerFn = std::mem::transmute(VA_RACE_REMOVE_PLAYER);
-        remove_fn(race, 0, to_remove_player);
+    // Re-enable physics for any previously hidden cars if user restarted race mid-session
+    if !cars_to_restore.is_empty() {
+        let set_phys: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_SET_PHYS_ENABLED);
+        for c in cars_to_restore {
+            if c >= 0x10000 {
+                set_phys(c, 0, 1);
+            }
+        }
+    }
+
+    // Hide eliminated AI car off-track (no collisions, no sound, off minimap, model kept alive for Podium!)
+    if car_to_hide != 0 {
+        hide_eliminated_car(race, car_to_hide);
     }
 
     if trigger_finish_now {
-        finish_eliminator_race_now(race, p1_obj, cp_mgr, won_flag);
+        finish_eliminator_race_now(race, p1_obj, &standings_snapshot, won_flag);
     } else if !race_done {
         *((race + 0x910) as *mut u32) = 999;
         *((race + 0x90C) as *mut f32) = 59940.0;
@@ -1620,6 +1773,7 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
         return;
     }
 
+    let screen_w = *((renderer + 0x0C) as *const i32) as f32;
     let screen_h = *((renderer + 0x10) as *const i32) as f32;
     let ui_s = current_ui_scale();
     let mut cars: [(f32, f32, f32, u32, u8); 36] = [(0.0, 0.0, 0.0, 0, 0); 36];
@@ -1632,7 +1786,13 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
             safe_read_f32(base + 8),
             safe_read_u32(base + 12),
         ) {
-            if sx.is_finite() && sy.is_finite() {
+            let cx = sx * ui_s;
+            let cy = screen_h - (sy + 3.0) * ui_s;
+            // Filter out cars parked off-track (e.g. eliminated AI at -5000,-200,-5000)
+            if sx.is_finite() && sy.is_finite()
+                && cx >= -8.0 && cx <= screen_w + 8.0
+                && cy >= -8.0 && cy <= screen_h + 8.0
+            {
                 let (_, _, prio) = role_argb_and_radius(role);
                 cars[n_cars] = (sx, sy, if ang.is_finite() { ang } else { 0.0 }, role, prio);
                 n_cars += 1;
@@ -1831,6 +1991,7 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_AI_2, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
     patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
+    patch_rel32(VA_CALL_CP_UPDATE_POS, 0xE8, hook_cp_update_pos as *const () as usize);
     patch_rel32(VA_CALL_HUD_DRAW, 0xE8, hook_hud_draw as *const () as usize);
 
     // 3. UI / HUD scaling and D3D7 arrows hooks
