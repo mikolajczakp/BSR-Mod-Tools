@@ -278,7 +278,11 @@ const VA_CP_UPDATE_POS: usize = 0x0044_FF30;
 const VA_CALL_CP_UPDATE_POS: usize = 0x0045_3ED8;
 const VA_COLL_REMOVE_BODY: usize = 0x0048_2AAE;
 const VA_CAR_SET_PHYS_ENABLED: usize = 0x0040_3640;
+const VA_CAR_SHOW: usize = 0x0040_4A60;
+const VA_CAR_HIDE: usize = 0x0040_4A90;
 const VA_CAR_STOP_AUDIO: usize = 0x0040_4CD0;
+const VA_SETUP_PODIUM: usize = 0x0045_7210;
+const VA_CALL_SETUP_PODIUM: usize = 0x0044_0CFC;
 const VA_PLAYER_SET_FINISHED: usize = 0x0042_3B30;
 const VA_APP_SHOW_RACE_RESULTS: usize = 0x0043_E950;
 const VA_APP_TRIGGER_EVENT: usize = 0x0044_0290;
@@ -361,6 +365,7 @@ struct EliminatorState {
     player_out: bool,
     player_won: bool,
     finish_triggered: bool,
+    podium_active: bool,
     total_cars: usize,
     active_cars: usize,
     last_banner: String,
@@ -380,6 +385,7 @@ impl Default for EliminatorState {
             player_out: false,
             player_won: false,
             finish_triggered: false,
+            podium_active: false,
             total_cars: 0,
             active_cars: 0,
             last_banner: String::new(),
@@ -833,7 +839,7 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
 type CpUpdatePosFn = unsafe extern "fastcall" fn(usize, usize, f32);
 type CollRemoveBodyFn = unsafe extern "fastcall" fn(usize, usize, usize);
 type CarSetPhysEnabledFn = unsafe extern "fastcall" fn(usize, usize, u32);
-type CarStopAudioFn = unsafe extern "fastcall" fn(usize, usize);
+type CarVoidFn = unsafe extern "fastcall" fn(usize, usize);
 type CarPhysSetTransformFn = unsafe extern "fastcall" fn(usize, usize, *const [f32; 3], *const [f32; 9]);
 type PlayerSetFinishedFn = unsafe extern "fastcall" fn(usize, usize);
 type AppShowResultsFn = unsafe extern "fastcall" fn(usize, usize);
@@ -844,6 +850,19 @@ fn play_beep_async(freq: u32, dur: u32) {
     thread::spawn(move || unsafe {
         Beep(freq, dur);
     });
+}
+
+/// Keep an eliminated AI car invisible (3D model + wheels + shadow) and off-minimap (Car+0xE0..0xE8)
+unsafe fn enforce_hidden_car_visuals(car: usize) {
+    if car < 0x10000 {
+        return;
+    }
+    let hide_car: CarVoidFn = std::mem::transmute(VA_CAR_HIDE);
+    hide_car(car, 0);
+    // Car::GetPos (0x404AC0) reads [Car + 0xE0/E4/E8] — moving it off-map hides its minimap arrow cleanly!
+    *((car + 0xE0) as *mut f32) = -5000.0;
+    *((car + 0xE4) as *mut f32) = -200.0;
+    *((car + 0xE8) as *mut f32) = -5000.0;
 }
 
 /// Hide an eliminated AI car off-track without destroying its 3D model / Car object,
@@ -873,11 +892,41 @@ unsafe fn hide_eliminated_car(race: usize, car: usize) {
             }
         }
     }
-    // 3. Disable physics simulation & engine audio (Podium re-positions & shows top 3 cleanly!)
+    // 3. Disable physics simulation & engine audio, and hide 3D car nodes + minimap coords!
     let set_phys: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_SET_PHYS_ENABLED);
     set_phys(car, 0, 0);
-    let stop_audio: CarStopAudioFn = std::mem::transmute(VA_CAR_STOP_AUDIO);
+    let stop_audio: CarVoidFn = std::mem::transmute(VA_CAR_STOP_AUDIO);
     stop_audio(car, 0);
+    enforce_hidden_car_visuals(car);
+}
+
+/// Hook on Race::SetupPodium (0x00440CFC -> 0x00457210):
+/// Restores 3D visibility of all hidden eliminated cars right before Podium places Top 3 on steps 1, 2, 3!
+unsafe extern "fastcall" fn hook_setup_podium(race: usize, _edx: usize) {
+    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
+        let mut to_show: Vec<usize> = Vec::new();
+        let mut standings: Vec<(usize, u32, f32, u32)> = Vec::new();
+        if let Some(lock) = ELIM_STATE.get() {
+            if let Ok(mut st) = lock.lock() {
+                st.podium_active = true;
+                for &(_, car, _) in &st.eliminated_entries {
+                    to_show.push(car);
+                }
+                standings = st.final_standings.clone();
+            }
+        }
+        let show_car: CarVoidFn = std::mem::transmute(VA_CAR_SHOW);
+        for car in to_show {
+            if car >= 0x10000 {
+                show_car(car, 0);
+            }
+        }
+        if !standings.is_empty() {
+            apply_final_standings(&standings);
+        }
+    }
+    let orig: CarVoidFn = std::mem::transmute(VA_SETUP_PODIUM);
+    orig(race, 0);
 }
 
 unsafe fn apply_final_standings(standings: &[(usize, u32, f32, u32)]) {
@@ -1018,6 +1067,7 @@ unsafe fn reset_eliminator(race: usize, total_cars: usize) {
             player_out: false,
             player_won: false,
             finish_triggered: false,
+            podium_active: false,
             total_cars,
             active_cars: total_cars,
             last_banner: String::new(),
@@ -1049,6 +1099,7 @@ unsafe fn tick_eliminator_frame(race: usize) {
     let p1_md = PLAYER1_MODEL_DATA.load(Ordering::Relaxed);
 
     let mut car_to_hide: usize = 0;
+    let mut hidden_cars_now: Vec<usize> = Vec::new();
     let mut cars_to_restore: Vec<usize> = Vec::new();
     let mut trigger_finish_now = false;
     let mut won_flag = false;
@@ -1070,6 +1121,7 @@ unsafe fn tick_eliminator_frame(race: usize) {
             st.player_out = false;
             st.player_won = false;
             st.finish_triggered = false;
+            st.podium_active = false;
             st.eliminated_entries.clear();
             st.eliminated_entry_set.clear();
             st.final_standings.clear();
@@ -1082,6 +1134,11 @@ unsafe fn tick_eliminator_frame(race: usize) {
         st.last_elapsed_sec = elapsed;
         let alive_now = cp_count.saturating_sub(st.eliminated_entries.len());
         st.active_cars = alive_now;
+        if !st.podium_active {
+            for &(_, car, _) in &st.eliminated_entries {
+                hidden_cars_now.push(car);
+            }
+        }
 
         if elapsed >= 0.5 && !st.go_logged {
             st.go_logged = true;
@@ -1210,17 +1267,24 @@ unsafe fn tick_eliminator_frame(race: usize) {
         }
     }
 
-    // Re-enable physics for any previously hidden cars if user restarted race mid-session
+    // Re-enable physics & visibility for any previously hidden cars if user restarted race mid-session
     if !cars_to_restore.is_empty() {
         let set_phys: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_SET_PHYS_ENABLED);
+        let show_car: CarVoidFn = std::mem::transmute(VA_CAR_SHOW);
         for c in cars_to_restore {
             if c >= 0x10000 {
                 set_phys(c, 0, 1);
+                show_car(c, 0);
             }
         }
     }
 
-    // Hide eliminated AI car off-track (no collisions, no sound, off minimap, model kept alive for Podium!)
+    // Keep all previously eliminated AI cars invisible & off-minimap until Podium!
+    for c in hidden_cars_now {
+        enforce_hidden_car_visuals(c);
+    }
+
+    // Hide newly eliminated AI car off-track (no collisions, no sound, invisible 3D, off minimap; restored at Podium!)
     if car_to_hide != 0 {
         hide_eliminated_car(race, car_to_hide);
     }
@@ -1992,6 +2056,7 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
     patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
     patch_rel32(VA_CALL_CP_UPDATE_POS, 0xE8, hook_cp_update_pos as *const () as usize);
+    patch_rel32(VA_CALL_SETUP_PODIUM, 0xE8, hook_setup_podium as *const () as usize);
     patch_rel32(VA_CALL_HUD_DRAW, 0xE8, hook_hud_draw as *const () as usize);
 
     // 3. UI / HUD scaling and D3D7 arrows hooks
