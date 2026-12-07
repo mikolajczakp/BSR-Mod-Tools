@@ -279,6 +279,7 @@ const VA_CALL_CP_UPDATE_POS: usize = 0x0045_3ED8;
 const VA_COLL_REMOVE_BODY: usize = 0x0048_2AAE;
 const VA_CAR_SET_PHYS_ENABLED: usize = 0x0040_3640;
 const VA_CAR_SYNC_VISUALS: usize = 0x0040_46E0;
+const VA_CAR_RESET_TO_TRANSFORM: usize = 0x0040_4710;
 const VA_CAR_SHOW: usize = 0x0040_4A60;
 const VA_CAR_HIDE: usize = 0x0040_4A90;
 const VA_CAR_STOP_AUDIO: usize = 0x0040_4CD0;
@@ -854,30 +855,37 @@ fn play_beep_async(freq: u32, dur: u32) {
     });
 }
 
-/// Keep an eliminated AI car invisible (3D body + wheels + shadow) and off-minimap (Car+0xE0..0xE8)
-unsafe fn enforce_hidden_car_visuals(car: usize) {
+/// Park & freeze an eliminated AI car far underground so its 3D body, wheels, shadow & minimap icon all vanish!
+unsafe fn park_car_underground(car: usize) {
     if car < 0x10000 {
         return;
     }
-    let hide_car: CarVoidFn = std::mem::transmute(VA_CAR_HIDE);
-    hide_car(car, 0);
-    // Sync 3D chassis (+0x1C), 4 wheels (+0x20..+0x2C) & antenna (+0x40) to the off-map CarPhysics transform!
-    let sync_vis: CarSyncVisualsFn = std::mem::transmute(VA_CAR_SYNC_VISUALS);
-    sync_vis(car, 0, 0.0);
-    // Also park the 3D SceneNode translations ([node + 0x28..+0x34]) off-map as an extra guarantee
-    for off in [0x1Cusize, 0x20, 0x24, 0x28, 0x2C, 0x40] {
-        if let Some(node) = safe_read_u32(car + off) {
-            if node >= 0x10000 && IsBadReadPtr((node as usize + 0x28) as *const c_void, 12) == 0 {
-                *((node as usize + 0x28) as *mut f32) = -5000.0;
-                *((node as usize + 0x2C) as *mut f32) = -200.0;
-                *((node as usize + 0x30) as *mut f32) = -5000.0;
+    let phys = safe_read_u32(car + 0xC8).unwrap_or(0) as usize;
+    if phys >= 0x10000 {
+        if let Some(vt) = safe_read_u32(phys) {
+            if vt >= 0x10000 {
+                // 1. Set CarPhysics target transform (+0x39C/+0x3A8) far off-map
+                let set_xf: CarPhysSetTransformFn = std::mem::transmute(*((vt as usize + 0x68) as *const usize));
+                let park_pos: [f32; 3] = [-5000.0, -200.0, -5000.0];
+                let id_rot: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+                set_xf(phys, 0, &park_pos, &id_rot);
             }
         }
     }
-    // Car::GetPos (0x404AC0) reads [Car + 0xE0/E4/E8] — moving it off-map hides its minimap arrow cleanly!
-    *((car + 0xE0) as *mut f32) = -5000.0;
-    *((car + 0xE4) as *mut f32) = -200.0;
-    *((car + 0xE8) as *mut f32) = -5000.0;
+    // 2. Call native Car::ResetToTransform (0x00404710 — exact function used by Podium @ 0x45735D!):
+    //    Re-initializes internal bamms state (vtable+0x60) to (-5000,-200,-5000) with zero velocity,
+    //    updates [Car+0xE0..0xE8] (minimap GetPos), and syncs all 6 3D nodes (+0x1C, +0x20..+0x2C, +0x40)
+    //    at their real world-position offset (+0x58..+0x60)!
+    let reset_xf: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_RESET_TO_TRANSFORM);
+    reset_xf(car, 0, 0);
+
+    let hide_car: CarVoidFn = std::mem::transmute(VA_CAR_HIDE);
+    hide_car(car, 0);
+}
+
+/// Keep an eliminated AI car frozen underground (prevents gravity free-fall & keeps 3D mesh + minimap hidden)
+unsafe fn enforce_hidden_car_visuals(car: usize) {
+    park_car_underground(car);
 }
 
 /// Hide an eliminated AI car off-track without destroying its 3D model / Car object,
@@ -896,21 +904,8 @@ unsafe fn hide_eliminated_car(race: usize, car: usize) {
             }
         }
     }
-    // 2. Teleport CarPhysics far below/off the track BEFORE disabling physics so SyncVisuals moves body+wheels!
-    if phys >= 0x10000 {
-        if let Some(vt) = safe_read_u32(phys) {
-            if vt >= 0x10000 {
-                let set_xf: CarPhysSetTransformFn = std::mem::transmute(*((vt as usize + 0x68) as *const usize));
-                let park_pos: [f32; 3] = [-5000.0, -200.0, -5000.0];
-                let id_rot: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
-                set_xf(phys, 0, &park_pos, &id_rot);
-            }
-        }
-    }
-    // 3. Sync 3D body+wheels+shadow off-map & hide minimap coords, then disable physics simulation & engine audio!
-    enforce_hidden_car_visuals(car);
-    let set_phys: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_SET_PHYS_ENABLED);
-    set_phys(car, 0, 0);
+    // 2. Teleport & re-init bamms + all 6 3D mesh nodes underground, and stop engine audio!
+    park_car_underground(car);
     let stop_audio: CarVoidFn = std::mem::transmute(VA_CAR_STOP_AUDIO);
     stop_audio(car, 0);
 }
