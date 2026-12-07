@@ -278,6 +278,7 @@ const VA_CP_UPDATE_POS: usize = 0x0044_FF30;
 const VA_CALL_CP_UPDATE_POS: usize = 0x0045_3ED8;
 const VA_COLL_REMOVE_BODY: usize = 0x0048_2AAE;
 const VA_CAR_SET_PHYS_ENABLED: usize = 0x0040_3640;
+const VA_CAR_SYNC_VISUALS: usize = 0x0040_46E0;
 const VA_CAR_SHOW: usize = 0x0040_4A60;
 const VA_CAR_HIDE: usize = 0x0040_4A90;
 const VA_CAR_STOP_AUDIO: usize = 0x0040_4CD0;
@@ -839,6 +840,7 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
 type CpUpdatePosFn = unsafe extern "fastcall" fn(usize, usize, f32);
 type CollRemoveBodyFn = unsafe extern "fastcall" fn(usize, usize, usize);
 type CarSetPhysEnabledFn = unsafe extern "fastcall" fn(usize, usize, u32);
+type CarSyncVisualsFn = unsafe extern "fastcall" fn(usize, usize, f32);
 type CarVoidFn = unsafe extern "fastcall" fn(usize, usize);
 type CarPhysSetTransformFn = unsafe extern "fastcall" fn(usize, usize, *const [f32; 3], *const [f32; 9]);
 type PlayerSetFinishedFn = unsafe extern "fastcall" fn(usize, usize);
@@ -852,13 +854,26 @@ fn play_beep_async(freq: u32, dur: u32) {
     });
 }
 
-/// Keep an eliminated AI car invisible (3D model + wheels + shadow) and off-minimap (Car+0xE0..0xE8)
+/// Keep an eliminated AI car invisible (3D body + wheels + shadow) and off-minimap (Car+0xE0..0xE8)
 unsafe fn enforce_hidden_car_visuals(car: usize) {
     if car < 0x10000 {
         return;
     }
     let hide_car: CarVoidFn = std::mem::transmute(VA_CAR_HIDE);
     hide_car(car, 0);
+    // Sync 3D chassis (+0x1C), 4 wheels (+0x20..+0x2C) & antenna (+0x40) to the off-map CarPhysics transform!
+    let sync_vis: CarSyncVisualsFn = std::mem::transmute(VA_CAR_SYNC_VISUALS);
+    sync_vis(car, 0, 0.0);
+    // Also park the 3D SceneNode translations ([node + 0x28..+0x34]) off-map as an extra guarantee
+    for off in [0x1Cusize, 0x20, 0x24, 0x28, 0x2C, 0x40] {
+        if let Some(node) = safe_read_u32(car + off) {
+            if node >= 0x10000 && IsBadReadPtr((node as usize + 0x28) as *const c_void, 12) == 0 {
+                *((node as usize + 0x28) as *mut f32) = -5000.0;
+                *((node as usize + 0x2C) as *mut f32) = -200.0;
+                *((node as usize + 0x30) as *mut f32) = -5000.0;
+            }
+        }
+    }
     // Car::GetPos (0x404AC0) reads [Car + 0xE0/E4/E8] — moving it off-map hides its minimap arrow cleanly!
     *((car + 0xE0) as *mut f32) = -5000.0;
     *((car + 0xE4) as *mut f32) = -200.0;
@@ -881,7 +896,7 @@ unsafe fn hide_eliminated_car(race: usize, car: usize) {
             }
         }
     }
-    // 2. Teleport CarPhysics far below/off the track (same vtable+0x68 method used by Podium!)
+    // 2. Teleport CarPhysics far below/off the track BEFORE disabling physics so SyncVisuals moves body+wheels!
     if phys >= 0x10000 {
         if let Some(vt) = safe_read_u32(phys) {
             if vt >= 0x10000 {
@@ -892,19 +907,19 @@ unsafe fn hide_eliminated_car(race: usize, car: usize) {
             }
         }
     }
-    // 3. Disable physics simulation & engine audio, and hide 3D car nodes + minimap coords!
+    // 3. Sync 3D body+wheels+shadow off-map & hide minimap coords, then disable physics simulation & engine audio!
+    enforce_hidden_car_visuals(car);
     let set_phys: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_SET_PHYS_ENABLED);
     set_phys(car, 0, 0);
     let stop_audio: CarVoidFn = std::mem::transmute(VA_CAR_STOP_AUDIO);
     stop_audio(car, 0);
-    enforce_hidden_car_visuals(car);
 }
 
 /// Hook on Race::SetupPodium (0x00440CFC -> 0x00457210):
 /// Restores 3D visibility of all hidden eliminated cars right before Podium places Top 3 on steps 1, 2, 3!
 unsafe extern "fastcall" fn hook_setup_podium(race: usize, _edx: usize) {
+    let mut to_show: Vec<usize> = Vec::new();
     if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
-        let mut to_show: Vec<usize> = Vec::new();
         let mut standings: Vec<(usize, u32, f32, u32)> = Vec::new();
         if let Some(lock) = ELIM_STATE.get() {
             if let Ok(mut st) = lock.lock() {
@@ -916,7 +931,7 @@ unsafe extern "fastcall" fn hook_setup_podium(race: usize, _edx: usize) {
             }
         }
         let show_car: CarVoidFn = std::mem::transmute(VA_CAR_SHOW);
-        for car in to_show {
+        for &car in &to_show {
             if car >= 0x10000 {
                 show_car(car, 0);
             }
@@ -927,6 +942,15 @@ unsafe extern "fastcall" fn hook_setup_podium(race: usize, _edx: usize) {
     }
     let orig: CarVoidFn = std::mem::transmute(VA_SETUP_PODIUM);
     orig(race, 0);
+    // Immediately sync 3D body+wheels of restored podium cars from their new podium transforms!
+    if !to_show.is_empty() {
+        let sync_vis: CarSyncVisualsFn = std::mem::transmute(VA_CAR_SYNC_VISUALS);
+        for car in to_show {
+            if car >= 0x10000 {
+                sync_vis(car, 0, 0.0);
+            }
+        }
+    }
 }
 
 unsafe fn apply_final_standings(standings: &[(usize, u32, f32, u32)]) {
