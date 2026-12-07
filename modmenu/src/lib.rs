@@ -277,7 +277,9 @@ const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
 const VA_CP_UPDATE_POS: usize = 0x0044_FF30;
 const VA_CALL_CP_UPDATE_POS: usize = 0x0045_3ED8;
 const VA_COLL_REMOVE_BODY: usize = 0x0048_2AAE;
-const VA_CAR_SET_PHYS_ENABLED: usize = 0x0040_3640;
+// CollisionWorld::AddBody (thiscall, `ret 4`, returns bool in AL, no duplicate check, hard cap 0x28 bodies).
+// Its only native caller is Race::AddPlayer (0x453C2F), so the engine never re-adds a removed body on Restart!
+const VA_COLL_ADD_BODY: usize = 0x0048_2A73;
 const VA_CAR_SYNC_VISUALS: usize = 0x0040_46E0;
 const VA_CAR_RESET_TO_TRANSFORM: usize = 0x0040_4710;
 const VA_CAR_SHOW: usize = 0x0040_4A60;
@@ -840,6 +842,7 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
 
 type CpUpdatePosFn = unsafe extern "fastcall" fn(usize, usize, f32);
 type CollRemoveBodyFn = unsafe extern "fastcall" fn(usize, usize, usize);
+type CollAddBodyFn = unsafe extern "fastcall" fn(usize, usize, usize) -> u8;
 type CarSetPhysEnabledFn = unsafe extern "fastcall" fn(usize, usize, u32);
 type CarSyncVisualsFn = unsafe extern "fastcall" fn(usize, usize, f32);
 type CarVoidFn = unsafe extern "fastcall" fn(usize, usize);
@@ -908,6 +911,43 @@ unsafe fn hide_eliminated_car(race: usize, car: usize) {
     park_car_underground(car);
     let stop_audio: CarVoidFn = std::mem::transmute(VA_CAR_STOP_AUDIO);
     stop_audio(car, 0);
+}
+
+/// True if `phys` is already registered in CollisionWorld's body array
+/// (`[cw + 8]` = body count, `[cw + 0xC + i*4]` = `CarPhysics*` — see CollisionWorld::AddBody @ 0x482A73).
+unsafe fn coll_world_has_body(cw: usize, phys: usize) -> bool {
+    let Some(count) = safe_read_u32(cw + 0x08) else { return false };
+    for i in 0..(count as usize).min(0x28) {
+        if safe_read_u32(cw + 0x0C + i * 4) == Some(phys as u32) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Undo `hide_eliminated_car` after a mid-race Restart: the engine repositions every car on the grid itself,
+/// but it never calls CollisionWorld::AddBody again (only Race::AddPlayer does), so without this the car stays
+/// frozen on the grid, because CollisionWorld::Step (0x482B68) integrates only bodies listed in its array.
+unsafe fn restore_eliminated_car(race: usize, car: usize) {
+    if car < 0x10000 {
+        return;
+    }
+    let phys = safe_read_u32(car + 0xC8).unwrap_or(0) as usize;
+    if phys >= 0x10000 && race >= 0x10000 {
+        if let Some(cw_u32) = safe_read_u32(race + 0x664) {
+            let cw = cw_u32 as usize;
+            if cw >= 0x10000 && !coll_world_has_body(cw, phys) {
+                let add_body: CollAddBodyFn = std::mem::transmute(VA_COLL_ADD_BODY);
+                let ok = add_body(cw, 0, phys);
+                log_debug(&format!(
+                    "[Eliminator] Restart: re-added car 0x{:08X} phys=0x{:08X} to CollisionWorld (ok={})",
+                    car, phys, ok
+                ));
+            }
+        }
+    }
+    let show_car: CarVoidFn = std::mem::transmute(VA_CAR_SHOW);
+    show_car(car, 0);
 }
 
 /// Hook on Race::SetupPodium (0x00440CFC -> 0x00457210):
@@ -1286,16 +1326,11 @@ unsafe fn tick_eliminator_frame(race: usize) {
         }
     }
 
-    // Re-enable physics & visibility for any previously hidden cars if user restarted race mid-session
-    if !cars_to_restore.is_empty() {
-        let set_phys: CarSetPhysEnabledFn = std::mem::transmute(VA_CAR_SET_PHYS_ENABLED);
-        let show_car: CarVoidFn = std::mem::transmute(VA_CAR_SHOW);
-        for c in cars_to_restore {
-            if c >= 0x10000 {
-                set_phys(c, 0, 1);
-                show_car(c, 0);
-            }
-        }
+    // Put previously eliminated cars back into the simulation if user restarted the race mid-session:
+    // re-add their physics body to CollisionWorld (without it CollisionWorld::Step never integrates the car!)
+    // and make the 3D model visible again.
+    for c in cars_to_restore {
+        restore_eliminated_car(race, c);
     }
 
     // Keep all previously eliminated AI cars invisible & off-minimap until Podium!
