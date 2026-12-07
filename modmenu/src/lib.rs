@@ -275,8 +275,6 @@ const VA_SR_AFTER_OPP: usize = 0x0043_1E02;
 const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
 const VA_RACE_ADD_CAR: usize = 0x0045_38C0;
 const VA_RACE_REMOVE_PLAYER: usize = 0x0045_3C50;
-const VA_RACE_FRAME_PRE: usize = 0x0045_69E0;
-const VA_CALL_RACE_FRAME_PRE: usize = 0x0043_D9DC;
 const VA_CUR_CAR_PHYSICS: usize = 0x0051_6178;
 const VA_HUD_DRAW: usize = 0x0045_8980;
 const VA_CALL_HUD_DRAW: usize = 0x0043_D776;
@@ -816,7 +814,6 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
 }
 
 type RaceRemovePlayerFn = unsafe extern "fastcall" fn(usize, usize, usize);
-type RaceFramePreFn = unsafe extern "fastcall" fn(usize, usize);
 type HudDrawFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
 
 unsafe fn read_player_name(player: usize) -> String {
@@ -1008,13 +1005,15 @@ unsafe fn tick_eliminator_frame(race: usize) {
     }
 }
 
-unsafe extern "fastcall" fn hook_race_frame_pre(race: usize, _edx: usize) {
-    tick_eliminator_frame(race);
-    let orig: RaceFramePreFn = std::mem::transmute(VA_RACE_FRAME_PRE);
-    orig(race, 0);
-}
-
 unsafe extern "fastcall" fn hook_hud_draw(hud: usize, _edx: usize, a1: usize, a2: usize) {
+    // Run Eliminator frame tick once per rendered race frame right before HUD + Minimap draw!
+    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
+        if let Some(race_u32) = safe_read_u32(0x004E_9804) {
+            if race_u32 >= 0x10000 {
+                tick_eliminator_frame(race_u32 as usize);
+            }
+        }
+    }
     let orig: HudDrawFn = std::mem::transmute(VA_HUD_DRAW);
     // In Eliminator mode, hide the stock "time remaining" HUD tile & countdown completely!
     if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 && hud >= 0x10000 {
@@ -1732,7 +1731,6 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_AI_2, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
     patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
-    patch_rel32(VA_CALL_RACE_FRAME_PRE, 0xE8, hook_race_frame_pre as *const () as usize);
     patch_rel32(VA_CALL_HUD_DRAW, 0xE8, hook_hud_draw as *const () as usize);
 
     // 3. UI / HUD scaling and D3D7 arrows hooks
