@@ -816,6 +816,12 @@ unsafe fn resolve_player_phys(player_obj: usize) -> usize {
 type RaceRemovePlayerFn = unsafe extern "fastcall" fn(usize, usize, usize);
 type HudDrawFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
 
+fn play_beep_async(freq: u32, dur: u32) {
+    thread::spawn(move || unsafe {
+        Beep(freq, dur);
+    });
+}
+
 unsafe fn read_player_name(player: usize) -> String {
     if player < 0x10000 || IsBadReadPtr((player + 0x11) as *const c_void, 24) != 0 {
         return "AI".to_string();
@@ -866,9 +872,6 @@ unsafe fn tick_eliminator_frame(race: usize) {
     if IN_GAME_RACE_MOD.load(Ordering::Relaxed) != 2 || race < 0x10000 {
         return;
     }
-    // Keep stock race timer disabled at 999 minutes so Eliminator never times out!
-    *((race + 0x910) as *mut u32) = 999;
-    *((race + 0x90C) as *mut f32) = 59940.0;
 
     let Some(cp_mgr_u32) = safe_read_u32(race + 0x6FC) else { return };
     if cp_mgr_u32 < 0x10000 {
@@ -890,6 +893,7 @@ unsafe fn tick_eliminator_frame(race: usize) {
 
     // Decide elimination while holding lock, then release lock BEFORE calling Race::RemovePlayer!
     let mut to_remove_player: usize = 0;
+    let mut race_done = false;
     {
         let lock = ELIM_STATE.get_or_init(|| Mutex::new(EliminatorState::default()));
         let Ok(mut st) = lock.lock() else { return };
@@ -905,6 +909,7 @@ unsafe fn tick_eliminator_frame(race: usize) {
             st.eliminated_models.clear();
             st.last_banner.clear();
             st.total_cars = cp_count;
+            st.go_logged = false;
         }
         st.last_elapsed_sec = elapsed;
         st.active_cars = cp_count;
@@ -917,85 +922,89 @@ unsafe fn tick_eliminator_frame(race: usize) {
             ));
         }
 
-        if st.player_won || st.player_out || elapsed < 0.5 || elapsed < st.next_elim_sec {
-            return;
-        }
-
-        if cp_count <= 1 {
-            st.player_won = !st.player_out;
-            st.last_banner = "ELIMINATOR WINNER!".to_string();
-            st.banner_until_sec = elapsed + 60.0;
-            Beep(1046, 160);
-            return;
-        }
-
-        // Find live car in CheckpointMgr with WORST (highest) race position [entry + 0xA4]
-        let mut worst_pos = 0u32;
-        let mut worst_player = 0usize;
-        let mut worst_phys = 0usize;
-        for i in 0..cp_count {
-            let Some(entry_u32) = safe_read_u32(entries_arr_u32 as usize + i * 4) else { continue };
-            let entry = entry_u32 as usize;
-            if entry < 0x10000 {
-                continue;
-            }
-            let Some(car_u32) = safe_read_u32(entry) else { continue };
-            if car_u32 < 0x10000 {
-                continue;
-            }
-            let Some(pl_u32) = safe_read_u32(car_u32 as usize + 0x0C) else { continue };
-            let pl = pl_u32 as usize;
-            if pl < 0x10000 {
-                continue;
-            }
-            let pos = safe_read_u32(entry + 0xA4).unwrap_or(0);
-            if pos >= worst_pos {
-                worst_pos = pos;
-                worst_player = pl;
-                worst_phys = resolve_player_phys(pl);
-            }
-        }
-
-        if worst_player == 0 {
-            st.next_elim_sec = elapsed + 15.0;
-            return;
-        }
-
-        let p1_phys = PLAYER1_PHYS.load(Ordering::Relaxed);
-        let is_p1 = (p1_obj != 0 && worst_player == p1_obj) || (p1_phys != 0 && worst_phys == p1_phys);
-        let remaining = cp_count.saturating_sub(1);
-        if is_p1 {
-            st.player_out = true;
-            if p1_md != 0 {
-                st.eliminated_models.insert(p1_md);
-            }
-            st.last_banner = format!("ELIMINATED! FINISHED P{}  (PRESS ESC)", cp_count);
-            st.banner_until_sec = elapsed + 120.0;
-            Beep(260, 260);
-            log_debug(&format!("[Eliminator] Player1 eliminated at P{}!", cp_count));
-        } else {
-            let driver = read_player_name(worst_player);
-            if player_in_race_list(race, worst_player) {
-                to_remove_player = worst_player;
-            }
-            st.active_cars = remaining;
-            if remaining <= 1 {
-                st.player_won = true;
-                st.last_banner = "ELIMINATOR WINNER!".to_string();
+        if st.player_won || st.player_out {
+            race_done = st.player_won;
+        } else if elapsed >= 0.5 && elapsed >= st.next_elim_sec {
+            if cp_count <= 1 {
+                st.player_won = !st.player_out;
+                st.last_banner = "ELIMINATOR WINNER! CROSS FINISH LINE".to_string();
                 st.banner_until_sec = elapsed + 120.0;
-                Beep(1046, 180);
-                log_debug(&format!("[Eliminator] Removed last AI '{}' -> Player1 WON!", driver));
+                race_done = true;
+                play_beep_async(1046, 160);
             } else {
-                st.last_banner = format!("OUT: {} (P{})!  {} LEFT", driver, cp_count, remaining);
-                st.banner_until_sec = elapsed + 3.5;
-                st.next_elim_sec = elapsed + 15.0;
-                Beep(520, 60);
-                log_debug(&format!(
-                    "[Eliminator] Removed AI '{}' (P{}, player=0x{:08X}), {} left",
-                    driver, cp_count, worst_player, remaining
-                ));
+                // Find live car in CheckpointMgr with WORST (highest) race position [entry + 0xA4]
+                let mut worst_pos = 0u32;
+                let mut worst_player = 0usize;
+                let mut worst_phys = 0usize;
+                for i in 0..cp_count {
+                    let Some(entry_u32) = safe_read_u32(entries_arr_u32 as usize + i * 4) else { continue };
+                    let entry = entry_u32 as usize;
+                    if entry < 0x10000 {
+                        continue;
+                    }
+                    let Some(car_u32) = safe_read_u32(entry) else { continue };
+                    if car_u32 < 0x10000 {
+                        continue;
+                    }
+                    let Some(pl_u32) = safe_read_u32(car_u32 as usize + 0x0C) else { continue };
+                    let pl = pl_u32 as usize;
+                    if pl < 0x10000 {
+                        continue;
+                    }
+                    let pos = safe_read_u32(entry + 0xA4).unwrap_or(0);
+                    if pos >= worst_pos {
+                        worst_pos = pos;
+                        worst_player = pl;
+                        worst_phys = resolve_player_phys(pl);
+                    }
+                }
+
+                if worst_player == 0 {
+                    st.next_elim_sec = elapsed + 15.0;
+                } else {
+                    let p1_phys = PLAYER1_PHYS.load(Ordering::Relaxed);
+                    let is_p1 = (p1_obj != 0 && worst_player == p1_obj) || (p1_phys != 0 && worst_phys == p1_phys);
+                    let remaining = cp_count.saturating_sub(1);
+                    if is_p1 {
+                        st.player_out = true;
+                        if p1_md != 0 {
+                            st.eliminated_models.insert(p1_md);
+                        }
+                        st.last_banner = format!("ELIMINATED! FINISHED P{}  (PRESS ESC)", cp_count);
+                        st.banner_until_sec = elapsed + 120.0;
+                        play_beep_async(260, 220);
+                    } else {
+                        let driver = read_player_name(worst_player);
+                        if player_in_race_list(race, worst_player) {
+                            to_remove_player = worst_player;
+                        }
+                        st.active_cars = remaining;
+                        if remaining <= 1 {
+                            st.player_won = true;
+                            st.last_banner = "ELIMINATOR WINNER! CROSS FINISH LINE".to_string();
+                            st.banner_until_sec = elapsed + 120.0;
+                            race_done = true;
+                            play_beep_async(1046, 160);
+                        } else {
+                            st.last_banner = format!("OUT: {} (P{})!  {} LEFT", driver, cp_count, remaining);
+                            st.banner_until_sec = elapsed + 3.5;
+                            st.next_elim_sec = elapsed + 15.0;
+                            play_beep_async(520, 50);
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // While Eliminator is running, disable stock race time limit (999m).
+    // Once Player1 WINS, set limit to 0 so crossing the finish line triggers the native finish & podium!
+    if race_done {
+        *((race + 0x910) as *mut u32) = 0;
+        *((race + 0x90C) as *mut f32) = 0.0;
+    } else {
+        *((race + 0x910) as *mut u32) = 999;
+        *((race + 0x90C) as *mut f32) = 59940.0;
     }
 
     // Call native Race::RemovePlayer outside the mutex: removes 3D car, physics, collisions & minimap icon!
@@ -1006,22 +1015,47 @@ unsafe fn tick_eliminator_frame(race: usize) {
 }
 
 unsafe extern "fastcall" fn hook_hud_draw(hud: usize, _edx: usize, a1: usize, a2: usize) {
-    // Run Eliminator frame tick once per rendered race frame right before HUD + Minimap draw!
-    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
+    let is_elim = IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2;
+    let mut race: usize = 0;
+    let mut cp_mgr: usize = 0;
+    if is_elim {
         if let Some(race_u32) = safe_read_u32(0x004E_9804) {
             if race_u32 >= 0x10000 {
-                tick_eliminator_frame(race_u32 as usize);
+                race = race_u32 as usize;
+                tick_eliminator_frame(race);
+                if let Some(cm) = safe_read_u32(race + 0x6FC) {
+                    if cm >= 0x10000 {
+                        cp_mgr = cm as usize;
+                    }
+                }
             }
         }
     }
     let orig: HudDrawFn = std::mem::transmute(VA_HUD_DRAW);
-    // In Eliminator mode, hide the stock "time remaining" HUD tile & countdown completely!
-    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 && hud >= 0x10000 {
-        let flag_ptr = (hud + 0x14) as *mut u8;
-        let saved = *flag_ptr;
-        *flag_ptr = 0;
+    // Repurpose the native top-right "time remaining" HUD tile to display the Eliminator countdown!
+    if is_elim && race != 0 && cp_mgr != 0 {
+        let rem_sec = if let Some(lock) = ELIM_STATE.get() {
+            if let Ok(st) = lock.lock() {
+                if st.player_won || st.player_out {
+                    0.0
+                } else if st.last_elapsed_sec < 0.5 {
+                    st.next_elim_sec.clamp(0.0, 59.0)
+                } else {
+                    (st.next_elim_sec - st.last_elapsed_sec).clamp(0.0, 59.0)
+                }
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let orig_mins = *((race + 0x910) as *const u32);
+        let orig_el = *((cp_mgr + 0x04) as *const f32);
+        *((race + 0x910) as *mut u32) = 1;
+        *((cp_mgr + 0x04) as *mut f32) = (60.0 - rem_sec).max(0.0);
         orig(hud, 0, a1, a2);
-        *flag_ptr = saved;
+        *((race + 0x910) as *mut u32) = orig_mins;
+        *((cp_mgr + 0x04) as *mut f32) = orig_el;
     } else {
         orig(hud, 0, a1, a2);
     }
@@ -1636,8 +1670,8 @@ unsafe fn draw_race_mod_hud_banner(renderer: usize) {
         } else if elapsed < 0.5 {
             format!("ELIMINATOR: GET READY!  ({} CARS)", st.active_cars)
         } else {
-            let secs = (st.next_elim_sec - elapsed).ceil().max(0.0) as u32;
-            format!("ELIMINATOR: NEXT OUT IN {}s  ({}/{} LEFT)", secs, st.active_cars, st.total_cars)
+            // Countdown is now shown cleanly in the native top-right HUD timer tile!
+            return;
         }
     };
     let Ok(cmsg) = CString::new(msg.as_str()) else { return };
