@@ -398,6 +398,16 @@ impl Default for EliminatorState {
 }
 static ELIM_STATE: OnceLock<Mutex<EliminatorState>> = OnceLock::new();
 
+// Lap-time telemetry for EVERY car in every race mode (lines "[Lap] ..." in bsr_debug.log).
+// Used to measure real AI pace per difficulty tier against the human player (BSR_AI_WORKSPACE\REPORTS\AI_DIFFICULTY_ANALYSIS.md).
+struct LapTelemetry {
+    race: usize,
+    last_elapsed: f32,
+    // cp_entry -> (last lap counter [entry+0x14], race clock at that moment, lap events seen, best full lap in seconds)
+    cars: HashMap<usize, (u32, f32, u32, f32)>,
+}
+static LAP_TELEM: OnceLock<Mutex<LapTelemetry>> = OnceLock::new();
+
 // Static null-terminated C strings for native in-game menu spinners
 static LBL_DIRECTION: &[u8] = b"DIRECTION\0";
 static HLP_DIRECTION: &[u8] = b"Drive track forward or in reverse.\0";
@@ -1351,7 +1361,96 @@ unsafe fn tick_eliminator_frame(race: usize) {
     }
 }
 
+/// Logs one "[Lap]" line whenever a car's lap counter ([CpEntry + 0x14]) changes, using the race clock
+/// ([CheckpointMgr + 0x04], pauses with ESC). Must run BEFORE hook_hud_draw temporarily rewrites that clock.
+/// The first event of every car is flagged `first=1`: it is the time from GO to the first line crossing, not a full lap.
+unsafe fn tick_lap_telemetry(race: usize) {
+    if race < 0x10000 {
+        return;
+    }
+    let Some(cp_mgr) = safe_read_u32(race + 0x6FC).map(|v| v as usize) else { return };
+    if cp_mgr < 0x10000 {
+        return;
+    }
+    let Some(elapsed) = safe_read_f32(cp_mgr + 0x04) else { return };
+    let Some(count_u32) = safe_read_u32(cp_mgr + 0x0C) else { return };
+    let Some(arr) = safe_read_u32(cp_mgr + 0x14).map(|v| v as usize) else { return };
+    let count = (count_u32 as usize).min(32);
+    if !elapsed.is_finite() || arr < 0x10000 || count == 0 {
+        return;
+    }
+    let p1_obj = PLAYER1_OBJ.load(Ordering::Relaxed);
+    let tier = IN_GAME_AI_TIER.load(Ordering::Relaxed);
+
+    let lock = LAP_TELEM.get_or_init(|| {
+        Mutex::new(LapTelemetry { race: 0, last_elapsed: 0.0, cars: HashMap::new() })
+    });
+    let Ok(mut st) = lock.lock() else { return };
+    let mut lines: Vec<String> = Vec::new();
+    if st.race != race || elapsed + 1.0 < st.last_elapsed {
+        st.race = race;
+        st.cars.clear();
+        lines.push(format!(
+            "[Lap] --- session race=0x{:08X} tier={} dir={} mod={} cars={} ---",
+            race,
+            tier,
+            IN_GAME_REVERSE.load(Ordering::Relaxed),
+            IN_GAME_RACE_MOD.load(Ordering::Relaxed),
+            count
+        ));
+    }
+    st.last_elapsed = elapsed;
+
+    for i in 0..count {
+        let Some(entry) = safe_read_u32(arr + i * 4).map(|v| v as usize) else { continue };
+        if entry < 0x10000 {
+            continue;
+        }
+        let Some(laps) = safe_read_u32(entry + 0x14) else { continue };
+        if let Some(rec) = st.cars.get_mut(&entry) {
+            if rec.0 != laps {
+                let lap_time = elapsed - rec.1;
+                let prev_laps = rec.0;
+                rec.0 = laps;
+                rec.1 = elapsed;
+                rec.2 += 1;
+                let first = rec.2 == 1;
+                if !first && lap_time > 0.0 && lap_time < rec.3 {
+                    rec.3 = lap_time;
+                }
+                let best = if rec.3 < f32::MAX { rec.3 } else { -1.0 };
+                let car = safe_read_u32(entry).unwrap_or(0) as usize;
+                let pl = if car >= 0x10000 { safe_read_u32(car + 0x0C).unwrap_or(0) as usize } else { 0 };
+                let is_player = p1_obj != 0 && pl == p1_obj;
+                lines.push(format!(
+                    "[Lap] car={} player={} laps={}->{} lap_time={:.3} best={:.3} clock={:.3} first={} tier={}",
+                    read_player_name(pl),
+                    is_player as u8,
+                    prev_laps,
+                    laps,
+                    lap_time,
+                    best,
+                    elapsed,
+                    first as u8,
+                    tier
+                ));
+            }
+        } else {
+            st.cars.insert(entry, (laps, elapsed, 0, f32::MAX));
+        }
+    }
+    drop(st);
+    for l in lines {
+        log_debug(&l);
+    }
+}
+
 unsafe extern "fastcall" fn hook_hud_draw(hud: usize, _edx: usize, a1: usize, a2: usize) {
+    if let Some(race_u32) = safe_read_u32(0x004E_9804) {
+        if race_u32 >= 0x10000 {
+            tick_lap_telemetry(race_u32 as usize);
+        }
+    }
     let is_elim = IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2;
     let mut race: usize = 0;
     let mut cp_mgr: usize = 0;
