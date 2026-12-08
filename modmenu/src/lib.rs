@@ -357,7 +357,7 @@ static IN_GAME_REVERSE: AtomicI32 = AtomicI32::new(0);       // 0=NORMAL, 1=REVE
 static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2=HARD, 3=EXPERT, 4=NIGHTMARE
 static IN_GAME_START_POS: AtomicI32 = AtomicI32::new(0);     // 0=BACK(OEM), 1=MIDDLE, 2=FRONT(POLE), 3=RANDOM
 static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 2=ELIMINATOR, 3=SECTORS, 4=TEAMS, 5=CLASS (1 = legacy GHOST, now a separate toggle)
-static IN_GAME_CLASS_COUNT: AtomicI32 = AtomicI32::new(1);   // CLASS: 0 = 2 classes, 1 = 3 classes (player's class included)
+static IN_GAME_CLASS_COUNT: AtomicI32 = AtomicI32::new(1);   // CLASS: 0 = 2 classes ... 11 = 13 classes (player's class included)
 static IN_GAME_TEAM_COUNT: AtomicI32 = AtomicI32::new(1);    // TEAMS: index into teams::TEAM_COUNTS (0 = 2 teams .. 6 = 8 teams)
 static IN_GAME_GHOST: AtomicI32 = AtomicI32::new(0);         // 0=OFF, 1=ON: no car-to-car collisions, works with every RACE MOD
 static IN_GAME_ELIM_TIME: AtomicI32 = AtomicI32::new(1);     // ELIMINATOR: index into ELIM_SECONDS (time between eliminations), shown in the RACE LENGTH row
@@ -556,13 +556,24 @@ static mut OPTS_RACE_MOD: [*const c_char; 5] = [ptr::null(); 5];
 
 // RACE TYPE (row id 7) is turned into these rows while CLASS or TEAMS is selected (the mode ignores CUP/OPEN).
 static LBL_CLASS_COUNT: &[u8] = b"CLASSES\0";
-static HLP_CLASS_COUNT: &[u8] = b"Classes on the track, yours included. Only your class is ranked; the field is split equally.\0";
+static HLP_CLASS_COUNT: &[u8] = b"Classes on the track, yours included (2+ cars each). Only your class is ranked. OPPONENTS follow this setting.\0";
 static OPT_CC_0: &[u8] = b"2 CLASSES\0";
 static OPT_CC_1: &[u8] = b"3 CLASSES\0";
-static mut OPTS_CLASS_COUNT: [*const c_char; 2] = [ptr::null(); 2];
+static OPT_CC_2: &[u8] = b"4 CLASSES\0";
+static OPT_CC_3: &[u8] = b"5 CLASSES\0";
+static OPT_CC_4: &[u8] = b"6 CLASSES\0";
+static OPT_CC_5: &[u8] = b"7 CLASSES\0";
+static OPT_CC_6: &[u8] = b"8 CLASSES\0";
+static OPT_CC_7: &[u8] = b"9 CLASSES\0";
+static OPT_CC_8: &[u8] = b"10 CLASSES\0";
+static OPT_CC_9: &[u8] = b"11 CLASSES\0";
+static OPT_CC_10: &[u8] = b"12 CLASSES\0";
+static OPT_CC_11: &[u8] = b"13 CLASSES\0";
+const CLASS_COUNT_OPTIONS: usize = 12;
+static mut OPTS_CLASS_COUNT: [*const c_char; CLASS_COUNT_OPTIONS] = [ptr::null(); CLASS_COUNT_OPTIONS];
 
 static LBL_TEAM_COUNT: &[u8] = b"TEAMS\0";
-static HLP_TEAM_COUNT: &[u8] = b"Number of equal teams (opponents are trimmed to fit). 1st place = number of cars in points, last = 1.\0";
+static HLP_TEAM_COUNT: &[u8] = b"Number of equal teams (2+ cars each). Teams use the skin names. 1st place = number of cars in points, last = 1.\0";
 static OPT_TC_0: &[u8] = b"2 TEAMS\0";
 static OPT_TC_1: &[u8] = b"3 TEAMS\0";
 static OPT_TC_2: &[u8] = b"4 TEAMS\0";
@@ -634,7 +645,7 @@ fn ensure_ini_loaded() {
                             teams::MODE_TEAMS => IN_GAME_RACE_MOD.store(teams::MODE_TEAMS, Ordering::Relaxed),
                             _ => IN_GAME_RACE_MOD.store(0, Ordering::Relaxed),
                         },
-                        "class_count" => IN_GAME_CLASS_COUNT.store(val.clamp(0, 1), Ordering::Relaxed),
+                                "class_count" => IN_GAME_CLASS_COUNT.store(val.clamp(0, CLASS_COUNT_OPTIONS as i32 - 1), Ordering::Relaxed),
                         "team_count" => IN_GAME_TEAM_COUNT.store(val.clamp(0, teams::TEAM_COUNTS.len() as i32 - 1), Ordering::Relaxed),
                         "ghost" => IN_GAME_GHOST.store(val.clamp(0, 1), Ordering::Relaxed),
                         "elim_time" => IN_GAME_ELIM_TIME.store(val.clamp(0, ELIM_SECONDS.len() as i32 - 1), Ordering::Relaxed),
@@ -673,7 +684,7 @@ fn save_mod_ini() {
         teams::MODE_TEAMS => teams::MODE_TEAMS,
         _ => 0,
     };
-    let cc = IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, 1);
+    let cc = IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, CLASS_COUNT_OPTIONS as i32 - 1);
     let tc = IN_GAME_TEAM_COUNT.load(Ordering::Relaxed).clamp(0, teams::TEAM_COUNTS.len() as i32 - 1);
     let gh = IN_GAME_GHOST.load(Ordering::Relaxed).clamp(0, 1);
     let et = IN_GAME_ELIM_TIME.load(Ordering::Relaxed).clamp(0, ELIM_SECONDS.len() as i32 - 1);
@@ -904,9 +915,9 @@ unsafe fn update_type_row(menu: usize) {
             (
                 LBL_CLASS_COUNT.as_ptr() as usize,
                 HLP_CLASS_COUNT.as_ptr() as usize,
-                2,
+                CLASS_COUNT_OPTIONS as i32,
                 ptr::addr_of!(OPTS_CLASS_COUNT) as usize,
-                IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, 1),
+                IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, CLASS_COUNT_OPTIONS as i32 - 1),
             )
         } else {
             (
@@ -939,7 +950,7 @@ unsafe fn update_type_row(menu: usize) {
         // stock race type back (the modes do not use it).
         let idx = *((val + 0x28) as *const i32);
         if applied == 1 {
-            if (0..2).contains(&idx) && idx != IN_GAME_CLASS_COUNT.load(Ordering::Relaxed) {
+            if (0..CLASS_COUNT_OPTIONS as i32).contains(&idx) && idx != IN_GAME_CLASS_COUNT.load(Ordering::Relaxed) {
                 IN_GAME_CLASS_COUNT.store(idx, Ordering::Relaxed);
                 save_mod_ini();
             }
@@ -951,12 +962,129 @@ unsafe fn update_type_row(menu: usize) {
     }
 }
 
+// OPPONENTS (row id 8) is a numeric spinner: value struct `+0x18` current value, `+0x1C` minimum, `+0x20` maximum,
+// `+0x24` wrap flag; the engine always steps by 1 (TD-24, handler 0x417C16). CLASS and TEAMS need the field to be a
+// whole number of cars per class / team, so while they are selected the value is snapped to the allowed series after
+// every key press (min, min+step, ...) and set to its minimum whenever the CLASSES / TEAMS spinner changes.
+static OPP_KEY: AtomicI32 = AtomicI32::new(-1);
+static OPP_PREV: AtomicI32 = AtomicI32::new(0);
+const VA_MENU_LAYOUT_ITEM: usize = 0x0041_82F0;
+type MenuLayoutItemFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
+
+/// (minimum, step) of the OPPONENTS series for the active mode: at least 2 cars per class (CLASS) or per team (TEAMS)
+/// and the player counts as one car, e.g. 3 classes: 5, 11, 17 ...; 3 teams: 5, 8, 11 ...
+fn opp_series() -> Option<(i32, i32)> {
+    let mode = IN_GAME_RACE_MOD.load(Ordering::Relaxed);
+    if mode == classes::MODE_CLASS {
+        let k = IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, CLASS_COUNT_OPTIONS as i32 - 1) + 2;
+        Some((2 * k - 1, 2 * k))
+    } else if mode == teams::MODE_TEAMS {
+        let i = IN_GAME_TEAM_COUNT.load(Ordering::Relaxed).clamp(0, teams::TEAM_COUNTS.len() as i32 - 1) as usize;
+        let t = teams::TEAM_COUNTS[i] as i32;
+        Some((2 * t - 1, t))
+    } else {
+        None
+    }
+}
+
+unsafe fn update_opp_row(menu: usize) {
+    let n_items = (safe_read_u32(menu + 0x18).unwrap_or(0) as usize).min(20);
+    let mut found: Option<(usize, usize)> = None;
+    for i in 0..n_items {
+        if let Some(r) = safe_read_u32(menu + 0x1C + i * 4).map(|v| v as usize) {
+            if r >= 0x10000 && IsBadReadPtr(r as *const c_void, 0x20) == 0 && safe_read_u32(r) == Some(8) {
+                found = Some((i, r));
+                break;
+            }
+        }
+    }
+    let Some((index, row)) = found else { return };
+    let get_fn: MenuGetItemFn = std::mem::transmute(VA_MENU_GET_ITEM);
+    let val = get_fn(menu, 0, index as u32, 0);
+    if val < 0x10000 || IsBadReadPtr(val as *const c_void, 0x38) != 0 {
+        return;
+    }
+    let cur = *((val + 0x18) as *const i32);
+    let min_field = *((val + 0x1C) as *const i32);
+    let max = *((val + 0x20) as *const i32);
+    if !(1..=100).contains(&max) || !(0..=100).contains(&min_field) {
+        return; // not the numeric spinner we expect
+    }
+    let Some((mn0, st0)) = opp_series() else {
+        // Stock behaviour: give back the minimum and forget the series.
+        if OPP_KEY.swap(-1, Ordering::Relaxed) != -1 && min_field != 1 {
+            *((val + 0x1C) as *mut i32) = 1;
+        }
+        return;
+    };
+    let (mn, st) = if mn0 > max { (max, 1) } else { (mn0, st0) };
+    let top = mn + ((max - mn) / st) * st;
+    let key = IN_GAME_RACE_MOD.load(Ordering::Relaxed) * 100
+        + if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == classes::MODE_CLASS {
+            IN_GAME_CLASS_COUNT.load(Ordering::Relaxed)
+        } else {
+            IN_GAME_TEAM_COUNT.load(Ordering::Relaxed)
+        };
+    let mut v = cur;
+    if OPP_KEY.swap(key, Ordering::Relaxed) != key {
+        v = mn; // mode or class/team count changed: start from the minimum
+    } else {
+        let prev = OPP_PREV.load(Ordering::Relaxed);
+        if v > prev {
+            v = if prev == mn && v == max && max != mn + 1 {
+                top // the engine wrapped from the minimum to the maximum (left key)
+            } else if prev + st <= top {
+                prev + st
+            } else {
+                mn
+            };
+        } else if v < prev {
+            v = if prev == top && v == min_field.max(mn) {
+                mn // the engine wrapped from the maximum to the minimum (right key)
+            } else if prev - st >= mn {
+                prev - st
+            } else {
+                top
+            };
+        }
+    }
+    OPP_PREV.store(v, Ordering::Relaxed);
+    if min_field != mn {
+        *((val + 0x1C) as *mut i32) = mn;
+    }
+    // The engine copies the row value into `[setup+0x110]` when it changes; keep that field in step with the snapped value.
+    if let Some(app) = safe_read_u32(0x004E_827C).map(|a| a as usize) {
+        if let Some(setup) = safe_read_u32(app + 0x2F394).map(|s| s as usize) {
+            if setup >= 0x10000 && IsBadReadPtr((setup + 0x110) as *const c_void, 4) == 0 {
+                *((setup + 0x110) as *mut i32) = v;
+            }
+        }
+    }
+    if v != cur {
+        *((val + 0x18) as *mut i32) = v;
+        // The row text is the number printed into `val+8` (a 16 byte buffer), then laid out again.
+        let txt = format!("{}\0", v);
+        for (j, b) in txt.bytes().enumerate().take(15) {
+            *((val + 8 + j) as *mut u8) = b;
+        }
+        let layout_a = safe_read_u32(val + 4).unwrap_or(0) as usize;
+        let layout_b = safe_read_u32(menu + 0x70).unwrap_or(0) as usize;
+        if layout_a >= 0x10000 {
+            let layout: MenuLayoutItemFn = std::mem::transmute(VA_MENU_LAYOUT_ITEM);
+            layout(menu, 0, layout_a, layout_b);
+        }
+        let refresh: MenuRefreshItemFn = std::mem::transmute(VA_MENU_REFRESH_ITEM);
+        refresh(menu, 0, row);
+    }
+}
+
 /// Called every time the menu positions a window: swaps the RACE LENGTH row to match the selected RACE MOD.
 unsafe fn update_mode_rows(menu: usize) {
     if menu == 0 || menu != RL_MENU.load(Ordering::Relaxed) {
         return;
     }
     update_type_row(menu);
+    update_opp_row(menu);
     let row = RL_ROW.load(Ordering::Relaxed);
     let val = RL_VAL.load(Ordering::Relaxed);
     if row < 0x10000 || val < 0x10000 {
@@ -1180,7 +1308,20 @@ unsafe fn init_static_option_tables() {
         OPT_RM_3.as_ptr() as *const c_char,
         OPT_RM_4.as_ptr() as *const c_char,
     ];
-    OPTS_CLASS_COUNT = [OPT_CC_0.as_ptr() as *const c_char, OPT_CC_1.as_ptr() as *const c_char];
+    OPTS_CLASS_COUNT = [
+        OPT_CC_0.as_ptr() as *const c_char,
+        OPT_CC_1.as_ptr() as *const c_char,
+        OPT_CC_2.as_ptr() as *const c_char,
+        OPT_CC_3.as_ptr() as *const c_char,
+        OPT_CC_4.as_ptr() as *const c_char,
+        OPT_CC_5.as_ptr() as *const c_char,
+        OPT_CC_6.as_ptr() as *const c_char,
+        OPT_CC_7.as_ptr() as *const c_char,
+        OPT_CC_8.as_ptr() as *const c_char,
+        OPT_CC_9.as_ptr() as *const c_char,
+        OPT_CC_10.as_ptr() as *const c_char,
+        OPT_CC_11.as_ptr() as *const c_char,
+    ];
     OPTS_TEAM_COUNT = [
         OPT_TC_0.as_ptr() as *const c_char,
         OPT_TC_1.as_ptr() as *const c_char,
@@ -1463,6 +1604,8 @@ pub(crate) struct SetupRestore {
     pub(crate) setup: usize,
     pub(crate) race_type: u32,
     pub(crate) n_opp: u32,
+    /// The player's class field when a mode replaced it for the selection (CLASS, see `classes::prepare`).
+    pub(crate) player_cls: Option<u32>,
 }
 
 impl SetupRestore {
@@ -1470,6 +1613,11 @@ impl SetupRestore {
         if IsBadReadPtr((self.setup + 0x110) as *const c_void, 8) == 0 {
             *((self.setup + 0x110) as *mut u32) = self.n_opp;
             *((self.setup + 0x114) as *mut u32) = self.race_type;
+        }
+        if let Some(c) = self.player_cls {
+            if IsBadReadPtr((self.setup + 0x24) as *const c_void, 4) == 0 {
+                *((self.setup + 0x24) as *mut u32) = c;
+            }
         }
     }
 }
@@ -2319,6 +2467,8 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
 ) -> u8 {
     ensure_ini_loaded();
     sync_menu_spinner_values();
+    // CLASS: the selection may have swapped the player's class field; give it back before any car is created.
+    classes::on_flush_begin();
 
     let mut entries: Vec<(usize, usize, usize)> = Vec::new();
     let q_lock = SPAWN_QUEUE.get_or_init(|| Mutex::new(Vec::with_capacity(32)));
@@ -2331,14 +2481,27 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
     classes::on_grid(race, &ai_players, player);
     teams::on_grid(race, &ai_players, player);
 
+    // CLASS: grid sorted by class quality (best class in front, the weakest at the back); `class_block` = (index of the
+    // first slot of the player's class block, number of AI cars in it), START POS then works inside that block.
+    let class_block = classes::order_grid(&mut entries);
+
     let total = entries.len() + 1;
     let sp_mode = IN_GAME_START_POS.load(Ordering::Relaxed).clamp(0, 3);
-    let target = match sp_mode {
-        1 => (total - 1) / 2,                        // MIDDLE (exact center of actual field!)
-        2 => 0,                                      // FRONT (Pole Position P1!)
-        3 => (GetTickCount() as usize) % total,      // RANDOM (always within 0..total-1!)
-        _ => total - 1,                              // BACK (OEM last slot)
+    let target = match class_block {
+        Some((start, len)) => match sp_mode {
+            1 => start + len / 2,                                    // MIDDLE of the own class
+            2 => start,                                              // FRONT of the own class
+            3 => start + (GetTickCount() as usize) % (len + 1),      // RANDOM inside the own class
+            _ => start + len,                                        // BACK of the own class
+        },
+        None => match sp_mode {
+            1 => (total - 1) / 2,                        // MIDDLE (exact center of actual field!)
+            2 => 0,                                      // FRONT (Pole Position P1!)
+            3 => (GetTickCount() as usize) % total,      // RANDOM (always within 0..total-1!)
+            _ => total - 1,                              // BACK (OEM last slot)
+        },
     };
+    let target = target.min(entries.len());
     entries.insert(target, (race, player, mode));
 
     let label = ["BACK", "MIDDLE", "FRONT", "RANDOM"][sp_mode as usize];
@@ -2860,6 +3023,9 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
             {
                 let (_, _, prio) = role_argb_and_radius(role);
                 let ovr = overrides.get(i).copied().flatten();
+                if ovr == Some(0) {
+                    continue; // CLASS: cars of the other classes get no arrow
+                }
                 cars[n_cars] = (sx, sy, if ang.is_finite() { ang } else { 0.0 }, role, prio, ovr);
                 n_cars += 1;
             }

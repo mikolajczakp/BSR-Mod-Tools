@@ -57,6 +57,8 @@ struct State {
     /// Player -> (original name, name with the team tag we wrote): keeps the tag from being added twice when the
     /// same Player object is assigned again.
     tagged: HashMap<usize, (String, String)>,
+    /// Team names taken from the skin names (index = team number, 0 = the player's team).
+    team_names: Vec<String>,
     /// RACE RESULTS are showing: the regrouped order is re-applied every frame (the engine recomputes positions).
     locked: bool,
     final_order: Vec<(usize, u32)>,
@@ -105,7 +107,7 @@ pub(crate) unsafe fn prepare(app: usize) -> Option<SetupRestore> {
     if let Ok(mut st) = lock().lock() {
         st.pending = Some((teams, size));
     }
-    let restore = SetupRestore { setup: si.setup, race_type: si.race_type, n_opp: si.n_opp };
+    let restore = SetupRestore { setup: si.setup, race_type: si.race_type, n_opp: si.n_opp, player_cls: None };
     *((si.setup + 0x110) as *mut u32) = n_opp as u32;
     *((si.setup + 0x114) as *mut u32) = 0; // CUP selection: the player's class only
     Some(restore)
@@ -132,7 +134,55 @@ unsafe fn raw_name(player: usize) -> String {
     String::from_utf8_lossy(&bytes[..len]).trim().to_string()
 }
 
-/// All cars exist (before they are added to the race): assigns the teams and puts the team letter in front of the names.
+/// Language ids 210..221 hold the names of the 12 standard team skins (`team1`..`team12`: Solar, Killroy, ...).
+const SKIN_TEXT_BASE: u32 = 210;
+const STD_SKINS: u32 = 12;
+/// `Lang::GetText(this = [GameApp+0x50344], id) -> const char*` (thiscall, `ret 4`).
+const VA_LANG_GET: usize = 0x0046_6790;
+type LangGetFn = unsafe extern "fastcall" fn(usize, usize, u32) -> *const c_char;
+
+/// Name of a team skin as the game shows it in the TEAM row (e.g. skin 5 = `NUKEM`).
+unsafe fn skin_name(app: usize, skin: u32) -> String {
+    if skin < STD_SKINS {
+        if let Some(lang) = safe_read_u32(app + 0x50344).map(|v| v as usize) {
+            if lang >= 0x10000 {
+                let get: LangGetFn = std::mem::transmute(VA_LANG_GET);
+                let p = get(lang, 0, SKIN_TEXT_BASE + skin) as usize;
+                if p >= 0x10000 {
+                    let mut bytes: Vec<u8> = Vec::with_capacity(24);
+                    for j in 0..24usize {
+                        if IsBadReadPtr((p + j) as *const c_void, 1) != 0 {
+                            break;
+                        }
+                        let b = *((p + j) as *const u8);
+                        if b == 0 {
+                            break;
+                        }
+                        bytes.push(b);
+                    }
+                    let s = String::from_utf8_lossy(&bytes).trim().to_ascii_uppercase();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+    format!("SKIN {}", skin + 1)
+}
+
+/// Three-letter tag put in front of the driver names: the first letters of the team name.
+fn team_tag(name: &str, team: usize) -> String {
+    let t: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(3).collect();
+    if t.is_empty() {
+        TEAM_LETTERS[team.min(7)].to_string()
+    } else {
+        t
+    }
+}
+
+/// All cars exist (before they are added to the race): assigns the teams, gives every team its own skin (the player's
+/// team keeps the skin chosen in the TEAM row) and puts the team tag in front of the names.
 pub(crate) unsafe fn on_grid(race: usize, ai: &[usize], player: usize) {
     if !active() {
         return;
@@ -144,8 +194,10 @@ pub(crate) unsafe fn on_grid(race: usize, ai: &[usize], player: usize) {
     st.locked = false;
     st.final_order.clear();
     st.last_elapsed = 0.0;
+    st.team_names.clear();
     st.plan = st.pending.take();
     let Some((teams, size)) = st.plan else { return };
+    let app = safe_read_u32(0x004E_827C).map(|v| v as usize).unwrap_or(0);
     let mut room: Vec<usize> = vec![size; teams];
     room[0] = size - 1; // the player takes one place in team A
     st.team_of.insert(player, 0);
@@ -164,25 +216,53 @@ pub(crate) unsafe fn on_grid(race: usize, ai: &[usize], player: usize) {
         }
         st.team_of.insert(p, t);
     }
+
+    // Skins: team 0 = the skin the player chose (`[Player+0x28]`), every other team gets its own standard skin.
+    let human_skin = safe_read_u32(player + 0x28).unwrap_or(0);
+    let mut skins: Vec<u32> = vec![human_skin];
+    for s in 0..STD_SKINS {
+        if skins.len() >= teams {
+            break;
+        }
+        if s != human_skin {
+            skins.push(s);
+        }
+    }
+    let names: Vec<String> = skins.iter().map(|&s| skin_name(app, s)).collect();
+    let tags: Vec<String> = names.iter().enumerate().map(|(t, n)| team_tag(n, t)).collect();
+
     let mut members: Vec<usize> = vec![0; teams];
     let assigned: Vec<(usize, usize)> = st.team_of.iter().map(|(&p, &t)| (p, t)).collect();
     for (p, t) in assigned {
         members[t] += 1;
         let current = raw_name(p);
-        // A name we tagged earlier is replaced by its original, so the letter is never added twice.
+        // A name we tagged earlier is replaced by its original, so the tag is never added twice.
         let base = match st.tagged.get(&p) {
             Some((orig, tag)) if *tag == current => orig.clone(),
             _ => current,
         };
-        let tagged = format!("{} {}", TEAM_LETTERS[t.min(7)], base);
+        let tagged = format!("{} {}", tags[t.min(tags.len() - 1)], base);
         rename_player(p, &tagged);
         let written = raw_name(p);
         st.tagged.insert(p, (base, written));
+        if p != player && IsBadReadPtr((p + 0x28) as *const c_void, 8) == 0 {
+            let skin = skins[t.min(skins.len() - 1)];
+            *((p + 0x28) as *mut u32) = skin;
+            *((p + 0x2C) as *mut u32) = skin;
+        }
     }
     log_debug(&format!(
-        "[Teams] grid: {} teams, cars per team {:?}, player in team A",
-        teams, members
+        "[Teams] grid: {} teams, cars per team {:?}; teams {}",
+        teams,
+        members,
+        names
+            .iter()
+            .zip(skins.iter())
+            .map(|(n, s)| format!("{}(skin {})", n, s))
+            .collect::<Vec<_>>()
+            .join(" ")
     ));
+    st.team_names = names;
 }
 
 fn points_for(pos: u32, total: usize) -> u32 {
@@ -271,7 +351,13 @@ pub(crate) unsafe fn on_show_results() {
     apply_order(&order);
     let summary: Vec<String> = rows
         .iter()
-        .map(|r| format!("{}={}p", TEAM_LETTERS[r.team.min(7)], r.points))
+        .map(|r| {
+            format!(
+                "{}={}p",
+                st.team_names.get(r.team).cloned().unwrap_or_else(|| TEAM_LETTERS[r.team.min(7)].to_string()),
+                r.points
+            )
+        })
         .collect();
     log_debug(&format!("[Teams] final: {} (results regrouped, {} cars)", summary.join(" "), order.len()));
     st.final_order = order;
@@ -320,7 +406,11 @@ pub(crate) unsafe fn draw_panel(renderer: usize) {
             .iter()
             .map(|r| ListRow {
                 swatch: TEAM_COLORS[r.team.min(7)],
-                left: format!("TEAM {}  ({})", TEAM_LETTERS[r.team.min(7)], r.cars),
+                left: format!(
+                    "{}  ({})",
+                    st.team_names.get(r.team).cloned().unwrap_or_else(|| format!("TEAM {}", TEAM_LETTERS[r.team.min(7)])),
+                    r.cars
+                ),
                 right: format!("{}", r.points),
                 me: r.team == 0,
             })

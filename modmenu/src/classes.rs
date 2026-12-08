@@ -1,13 +1,17 @@
 //! CLASS race mode: cars of several classes share the track, but only the player's class is classified.
 //!
-//! * `prepare` (runs right before the engine selects the opponents): picks the other classes at random from the
-//!   same group as the player's class (STD `0..4`, HOP `5..9`, specials `10..12`), splits the field equally between
-//!   the classes and switches the driver pool records on/off (flag `rec+0`) so the engine's OPEN RACE selection
-//!   (forced for this call) finds exactly the wanted drivers of exactly the wanted classes.
+//! * `prepare` (runs right before the engine selects the opponents): picks the other classes at random from ALL
+//!   classes, splits the field equally between the classes and switches the driver pool records on/off (flag
+//!   `rec+0`) so the engine's OPEN RACE selection (forced for this call) finds exactly the wanted drivers of exactly
+//!   the wanted classes. The engine only accepts the special classes 10..12 when the player's class is >= 10, so for
+//!   the duration of the selection the player's class field is set to 10 (it is restored in `on_flush_begin`, before
+//!   any car is created).
 //! * `on_grid` (cars exist): remembers the class of every car.
+//! * `order_grid`: the grid is sorted by class quality (best class in front, the weakest class at the back); the
+//!   player stands inside the block of his own class, at the place START POS asks for.
 //! * `after_update_positions` (every frame, after `CheckpointMgr::UpdatePositions`): writes a classification into
 //!   `[CpEntry + 0xA4]` with the player's class first (HUD position, RACE RESULTS and PODIUM all read that field).
-//! * HUD: list of the classes under the minimap, other classes in their own colour on the minimap.
+//! * HUD: list of the classes under the minimap; cars of the other classes get no minimap arrow.
 //!
 //! Class numbering (TD-23): the `rec+0x20` class of a driver is the number in `Data\Cars\class_*.bin` minus 1.
 
@@ -20,7 +24,7 @@ pub(crate) fn active() -> bool {
     IN_GAME_RACE_MOD.load(Ordering::Relaxed) == MODE_CLASS
 }
 
-const NCLASS: i32 = 13;
+pub(crate) const NCLASS: i32 = 13;
 const CLASS_NAMES: [&str; 13] = [
     "JUNIOR STD",
     "SKILLED STD",
@@ -36,9 +40,9 @@ const CLASS_NAMES: [&str; 13] = [
     "MICRO",
     "FORMULA",
 ];
-/// Minimap colours of the other classes (the player's class keeps the stock colours).
-const COL_OTHER: [u32; 2] = [0xFFE8_A030, 0xFF40_D0E0];
-const COL_OWN: u32 = 0xFF1E_F54C;
+/// Classes from the weakest to the strongest car: engine power = max torque x max RPM taken from the
+/// `bamms_<class>_mid.bin` files (`EXPERIMENTS\class_power_rank.py`, 2026-12-08).
+const STRENGTH_ORDER: [i32; 13] = [0, 1, 2, 3, 5, 4, 6, 7, 10, 8, 9, 11, 12];
 
 fn class_name(c: i32) -> &'static str {
     if (0..NCLASS).contains(&c) {
@@ -48,15 +52,9 @@ fn class_name(c: i32) -> &'static str {
     }
 }
 
-/// STD = 0, HOP = 1, specials (Monster, Micro, Formula) = 2.
-fn group_of(c: i32) -> i32 {
-    if c <= 4 {
-        0
-    } else if c <= 9 {
-        1
-    } else {
-        2
-    }
+/// 0 = weakest class ... 12 = strongest.
+fn strength(c: i32) -> usize {
+    STRENGTH_ORDER.iter().position(|&x| x == c).unwrap_or(0)
 }
 
 #[derive(Clone)]
@@ -75,8 +73,10 @@ struct State {
     class_of: HashMap<usize, i32>,
     my_rank: usize,
     my_total: usize,
-    /// Cars per class on the track: `(class, count)`, own class first.
+    /// Cars per class on the track, best class first.
     counts: Vec<(i32, usize)>,
+    /// The player's own class field was replaced for the selection: (player object, original value).
+    restore_cls: Option<(usize, u32)>,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -113,6 +113,7 @@ unsafe fn rating(rec: usize, skill: usize) -> f32 {
 pub(crate) unsafe fn prepare(app: usize) -> Option<SetupRestore> {
     if let Ok(mut st) = lock().lock() {
         st.pending = None;
+        st.restore_cls = None;
     }
     let si = read_setup(app)?;
     let own = map_player_class(app, si.player_cls)?;
@@ -120,14 +121,16 @@ pub(crate) unsafe fn prepare(app: usize) -> Option<SetupRestore> {
         log_debug(&format!("[Class] unknown player class {}, mode skipped", own));
         return None;
     }
-    let k_want: usize = if IN_GAME_CLASS_COUNT.load(Ordering::Relaxed) == 0 { 2 } else { 3 };
-    // Candidates: the same group; the engine only accepts class 10 when it is the player's own class.
-    let mut cands: Vec<i32> = (0..NCLASS).filter(|&c| c != own && group_of(c) == group_of(own)).collect();
-    if own >= 10 {
-        cands.retain(|&c| c != 10);
+    // The engine accepts the special classes 10..12 only when the player's class is >= 10. Presenting class 10 as the
+    // player's class for the selection allows all 13 classes, provided class 10 maps to itself.
+    let can_override = map_player_class(app, 10) == Some(10);
+    let mut cands: Vec<i32> = (0..NCLASS).filter(|&c| c != own).collect();
+    if !can_override && si.player_cls < 10 {
+        cands.retain(|&c| c < 10);
     }
+    let k_want = IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, 11) as usize + 2;
     let total = si.n_opp as usize + 1;
-    let k = k_want.min(1 + cands.len()).min(total);
+    let k = k_want.min(1 + cands.len()).min(total / 2);
     if k < 2 {
         log_debug(&format!("[Class] only {} car(s) or no second class available, mode skipped", total));
         return None;
@@ -181,22 +184,42 @@ pub(crate) unsafe fn prepare(app: usize) -> Option<SetupRestore> {
     let wanted: usize = quota.iter().sum();
     let enabled: usize = classes.iter().map(|&c| pool.enabled_of(c).len()).sum();
     log_debug(&format!(
-        "[Class] plan: own {} ({}), others {:?}, AI per class {:?} (field {} cars), drivers enabled {} of {} wanted",
+        "[Class] plan: own {} ({}), others {:?} of {} requested classes, AI per class {:?} (field {} cars), drivers enabled {} of {} wanted, class override {}",
         own,
         class_name(own),
         others,
+        k_want,
         quota,
         total,
         enabled,
-        wanted
+        wanted,
+        if can_override { "on" } else { "off" }
     ));
 
+    let mut restore = SetupRestore { setup: si.setup, race_type: si.race_type, n_opp: si.n_opp, player_cls: None };
     if let Ok(mut st) = lock().lock() {
         st.pending = Some(Plan { own, others, quota });
+        if can_override {
+            st.restore_cls = Some((si.setup, si.player_cls));
+            restore.player_cls = Some(si.player_cls);
+        }
     }
-    let restore = SetupRestore { setup: si.setup, race_type: si.race_type, n_opp: si.n_opp };
     *((si.setup + 0x114) as *mut u32) = 1; // multi-class selection for this call only
+    if can_override {
+        *((si.setup + 0x24) as *mut u32) = 10;
+    }
     Some(restore)
+}
+
+/// Called at the very start of the grid assembly (inside the selection call, before any car is created): gives the
+/// player's own class field back.
+pub(crate) unsafe fn on_flush_begin() {
+    let Ok(mut st) = lock().lock() else { return };
+    if let Some((setup, orig)) = st.restore_cls.take() {
+        if IsBadReadPtr((setup + 0x24) as *const c_void, 4) == 0 {
+            *((setup + 0x24) as *mut u32) = orig;
+        }
+    }
 }
 
 /// All cars exist: remembers the class of each one (`[Player + 0x24]`, the human gets the player's class).
@@ -230,10 +253,29 @@ pub(crate) unsafe fn on_grid(race: usize, ai: &[usize], player: usize) {
         if stray > 0 { format!(", {} car(s) of unexpected classes", stray) } else { String::new() },
         safe_read_u32(player + 0x24).unwrap_or(0xFFFF_FFFF)
     ));
+    counts.sort_by_key(|&(c, _)| std::cmp::Reverse(strength(c)));
     st.counts = counts;
 }
 
-/// Class classification: the player's class first, then the other classes; inside a class the stock order stays.
+/// Sorts the AI entries of the grid queue by class quality (best class first, the weakest at the back) and returns
+/// `(start, len)` of the block of the player's own class (`start` = number of AI cars of better classes). The
+/// player is inserted into that block. `None` when the mode is not applied to this race.
+pub(crate) unsafe fn order_grid(ai: &mut Vec<(usize, usize, usize)>) -> Option<(usize, usize)> {
+    if !active() {
+        return None;
+    }
+    let st = lock().lock().ok()?;
+    let own = st.plan.as_ref()?.own;
+    let class_strength = |e: &(usize, usize, usize)| st.class_of.get(&e.1).map(|&c| strength(c)).unwrap_or(0);
+    ai.sort_by_key(|e| std::cmp::Reverse(class_strength(e)));
+    let own_strength = strength(own);
+    let start = ai.iter().filter(|e| class_strength(e) > own_strength).count();
+    let len = ai.iter().filter(|e| st.class_of.get(&e.1) == Some(&own)).count();
+    Some((start, len))
+}
+
+/// Class classification: the player's class first, then the other classes (strongest first); inside a class the
+/// stock order stays.
 pub(crate) unsafe fn after_update_positions(cp_mgr: usize) {
     let Ok(mut guard) = lock().lock() else { return };
     let st: &mut State = &mut guard;
@@ -251,7 +293,7 @@ pub(crate) unsafe fn after_update_positions(cp_mgr: usize) {
         let class = if pl == p1 { Some(plan.own) } else { st.class_of.get(&pl).copied() };
         let rank = match class {
             Some(c) if c == plan.own => 0,
-            Some(c) => 1 + plan.others.iter().position(|&o| o == c).unwrap_or(plan.others.len()),
+            Some(c) => 1 + (NCLASS as usize - 1 - strength(c)),
             None => 99,
         };
         rows.push((rank, stock, entry, pl as u32));
@@ -264,7 +306,7 @@ pub(crate) unsafe fn after_update_positions(cp_mgr: usize) {
     st.my_rank = rows.iter().position(|r| r.3 as usize == p1).map(|i| i + 1).unwrap_or(0);
 }
 
-/// Per minimap arrow (same order as `[CheckpointMgr+0x14]`): `Some(colour)` for cars of the other classes.
+/// Per minimap arrow (same order as `[CheckpointMgr+0x14]`): `Some(0)` hides the arrow (cars of the other classes).
 pub(crate) unsafe fn arrow_colors(cp_mgr: usize) -> Vec<Option<u32>> {
     let Ok(st) = lock().try_lock() else { return Vec::new() };
     let Some(plan) = st.plan.as_ref() else { return Vec::new() };
@@ -276,10 +318,7 @@ pub(crate) unsafe fn arrow_colors(cp_mgr: usize) -> Vec<Option<u32>> {
                 return None;
             }
             match st.class_of.get(&pl) {
-                Some(&c) if c != plan.own => {
-                    let i = plan.others.iter().position(|&o| o == c).unwrap_or(0);
-                    Some(COL_OTHER[i % COL_OTHER.len()])
-                }
+                Some(&c) if c != plan.own => Some(0),
                 _ => None,
             }
         })
@@ -296,11 +335,11 @@ pub(crate) unsafe fn draw_panel(renderer: usize) {
         if st.race == 0 || st.race != CURRENT_RACE_PTR.load(Ordering::Relaxed) {
             return;
         }
-        let mut rows: Vec<ListRow> = Vec::with_capacity(plan.others.len() + 1);
-        for (i, &(c, n)) in st.counts.iter().enumerate() {
-            let own = i == 0;
+        let mut rows: Vec<ListRow> = Vec::with_capacity(st.counts.len());
+        for &(c, n) in st.counts.iter() {
+            let own = c == plan.own;
             rows.push(ListRow {
-                swatch: if own { COL_OWN } else { COL_OTHER[(i - 1) % COL_OTHER.len()] },
+                swatch: 0,
                 left: if own { format!("{} (YOU)", class_name(c)) } else { class_name(c).to_string() },
                 right: format!("{} cars", n),
                 me: own,

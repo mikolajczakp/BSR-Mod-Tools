@@ -36,22 +36,32 @@ pub(crate) unsafe fn draw_list(renderer: usize, title: &str, rows: &[ListRow]) {
     let rh = *((renderer + 0x10) as *const i32) as f32;
     let s = current_ui_scale();
     let vh = rh / s;
+    let vw = rw / s;
     let h_small = {
         let h = text_extent(white, "0").1 as f32;
         if (6.0..=64.0).contains(&h) { h } else { 16.0 }
     };
 
     let list_x = 12.0f32;
-    let list_w = 190.0f32;
     let pad = 6.0f32;
     let row_h = h_small + 3.0;
+    // Width from the real text: swatch + left text + gap + right text of the widest row (and the title), at least 190.
+    let sw = (h_small * 0.7).round().max(6.0);
+    let mut need_w = text_extent(white, title).0 as f32;
+    for row in rows {
+        let font = if row.me { green } else { white };
+        let lw = text_extent(font, &row.left).0 as f32;
+        let rw_txt = if row.right.is_empty() { 0.0 } else { text_extent(font, &row.right).0 as f32 + 14.0 };
+        let lead = if row.swatch != 0 { sw + 6.0 } else { 0.0 };
+        need_w = need_w.max(lead + lw + rw_txt);
+    }
+    let list_w = need_w.max(190.0).min(vw * 0.6);
     let list_top = match minimap_bottom() {
         Some(oy) if (oy as f32) > vh * 0.3 && (oy as f32) <= vh => oy as f32 - LIST_GAP,
         _ => vh - LIST_TOP,
     };
     let n_lines = 1 + rows.len();
     let list_bottom = list_top - pad * 2.0 - n_lines as f32 * row_h + 3.0;
-    let _ = rw;
     let px = |x: f32| x * s;
     let py = |y: f32| rh - y * s;
 
@@ -63,7 +73,6 @@ pub(crate) unsafe fn draw_list(renderer: usize, title: &str, rows: &[ListRow]) {
         y1: py(list_bottom),
         argb: 0xA010_1018,
     });
-    let sw = (h_small * 0.7).round().max(6.0);
     let first_y = list_top - pad - h_small - row_h;
     for (j, row) in rows.iter().enumerate() {
         if row.swatch == 0 {
