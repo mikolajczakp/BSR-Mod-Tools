@@ -599,8 +599,8 @@ const COL_CUR: u32 = 0xFFFF_D619;
 
 /// `GameApp` font slots (see the loader at 0x436D93): white `font_laptimes75white`, green `font_laptimes75green`,
 /// red `font_menu_hilite` (fallback). Every font has one colour baked into its texture.
-const APP_FONT_WHITE: usize = 0x50360;
-const APP_FONT_GREEN: usize = 0x50368;
+pub(crate) const APP_FONT_WHITE: usize = 0x50360;
+pub(crate) const APP_FONT_GREEN: usize = 0x50368;
 const APP_FONT_RED: usize = 0x5037C;
 /// White `font_menu_normal` (the big menu font), used for the falling points.
 const APP_FONT_MENU: usize = 0x50374;
@@ -609,8 +609,8 @@ const APP_FONT_MENU: usize = 0x50374;
 const STAKE_BAR_W: f32 = 320.0;
 /// Standings list: gap below the minimap's bottom edge, and the distance from the top of the screen used when the
 /// minimap position is unknown.
-const LIST_GAP: f32 = 34.0;
-const LIST_TOP: f32 = 300.0;
+pub(crate) const LIST_GAP: f32 = 34.0;
+pub(crate) const LIST_TOP: f32 = 300.0;
 
 #[derive(Default)]
 struct Panel {
@@ -651,7 +651,7 @@ pub(crate) fn note_minimap(size: usize, x: i32, y: i32) {
 
 /// Bottom edge (virtual 2D units, y up) of the minimap, or `None` when it was not drawn recently. `DrawMap` receives
 /// the bottom-left corner of the minimap as its origin (log 2026-12-07: size L, origin y = 859 on a 1080 high screen).
-fn minimap_bottom() -> Option<i32> {
+pub(crate) fn minimap_bottom() -> Option<i32> {
     let age = unsafe { GetTickCount() }.wrapping_sub(MM_STAMP.load(Ordering::Relaxed) as u32);
     if age > 500 {
         return None;
@@ -734,16 +734,16 @@ fn build_panel(st: &SectorState, p1: usize, now: f32) -> Option<Panel> {
 }
 
 #[derive(Clone, Copy)]
-struct Quad {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    argb: u32,
+pub(crate) struct Quad {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
+    pub(crate) argb: u32,
 }
 
 /// Draws coloured triangles (screen pixels, y down) with alpha blending and restores the D3D7 state afterwards.
-unsafe fn draw_tris(renderer: usize, verts: &[D3dTlVertex]) {
+pub(crate) unsafe fn draw_tris(renderer: usize, verts: &[D3dTlVertex]) {
     if verts.is_empty() || renderer < 0x10000 {
         return;
     }
@@ -802,7 +802,7 @@ unsafe fn draw_tris(renderer: usize, verts: &[D3dTlVertex]) {
     }
 }
 
-fn push_quad(v: &mut Vec<D3dTlVertex>, q: Quad) {
+pub(crate) fn push_quad(v: &mut Vec<D3dTlVertex>, q: Quad) {
     let p = |x: f32, y: f32| D3dTlVertex { x, y, z: 0.0, rhw: 1.0, color: q.argb };
     v.push(p(q.x0, q.y0));
     v.push(p(q.x1, q.y0));
@@ -819,7 +819,7 @@ type FontLayoutFn = unsafe extern "fastcall" fn(usize, usize, *mut *const u8, *m
 
 /// Width and height in virtual units of `s` drawn with `font`, measured with the engine's own glyph layout. The text is
 /// drawn from its bottom-left corner upwards (y of `Font::DrawText` is the bottom of the glyph cells).
-unsafe fn text_extent(font: usize, s: &str) -> (i32, i32) {
+pub(crate) unsafe fn text_extent(font: usize, s: &str) -> (i32, i32) {
     let Ok(c) = CString::new(s) else { return (0, 0) };
     let bytes = c.as_bytes_with_nul();
     let mut p: *const u8 = bytes.as_ptr();
@@ -843,7 +843,7 @@ unsafe fn text_extent(font: usize, s: &str) -> (i32, i32) {
 }
 
 /// A valid font pointer from `GameApp`, falling back to the red menu font.
-unsafe fn app_font(app: usize, slot: usize) -> usize {
+pub(crate) unsafe fn app_font(app: usize, slot: usize) -> usize {
     for off in [slot, APP_FONT_RED] {
         if let Some(f) = safe_read_u32(app + off).map(|v| v as usize) {
             if f >= 0x10000 {

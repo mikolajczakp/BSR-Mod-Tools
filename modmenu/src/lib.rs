@@ -18,7 +18,10 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod classes;
+mod hudlist;
 mod sectors;
+mod teams;
 
 // --- Minimal Win32 FFI ---
 type HModule = *mut c_void;
@@ -303,6 +306,8 @@ const VA_QR_ADD_AI_2: usize = 0x0043_9FB4;
 const VA_QR_ADD_PLAYER: usize = 0x0043_9FD3;
 // Quick Race opponent selection (thiscall, ret 8): the single `call 0x439B20` site and the function itself.
 const VA_CALL_SELECT_OPP: usize = 0x0043_A6E0;
+// The only `call GameApp::ShowRaceResults (0x43E950)` of `Race::Update` (TD-23).
+const VA_CALL_SHOW_RESULTS: usize = 0x0045_3D77;
 const VA_SELECT_OPP: usize = 0x0043_9B20;
 // Driver pool in GameApp: count at +0x2F41C, records (0x104 B) from +0x2F420. The next GameApp field starts at
 // +0x4EFF0 = record 500, so the array holds at most 500 records (the stock file fills 312).
@@ -351,7 +356,9 @@ static ORIG_D3D_50: AtomicUsize = AtomicUsize::new(0);
 static IN_GAME_REVERSE: AtomicI32 = AtomicI32::new(0);       // 0=NORMAL, 1=REVERSE
 static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2=HARD, 3=EXPERT, 4=NIGHTMARE
 static IN_GAME_START_POS: AtomicI32 = AtomicI32::new(0);     // 0=BACK(OEM), 1=MIDDLE, 2=FRONT(POLE), 3=RANDOM
-static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 2=ELIMINATOR, 3=SECTORS (1 = legacy GHOST, now a separate toggle; 4,5 reserved: TEAMS, CLASS)
+static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 2=ELIMINATOR, 3=SECTORS, 4=TEAMS, 5=CLASS (1 = legacy GHOST, now a separate toggle)
+static IN_GAME_CLASS_COUNT: AtomicI32 = AtomicI32::new(1);   // CLASS: 0 = 2 classes, 1 = 3 classes (player's class included)
+static IN_GAME_TEAM_COUNT: AtomicI32 = AtomicI32::new(1);    // TEAMS: index into teams::TEAM_COUNTS (0 = 2 teams .. 6 = 8 teams)
 static IN_GAME_GHOST: AtomicI32 = AtomicI32::new(0);         // 0=OFF, 1=ON: no car-to-car collisions, works with every RACE MOD
 static IN_GAME_ELIM_TIME: AtomicI32 = AtomicI32::new(1);     // ELIMINATOR: index into ELIM_SECONDS (time between eliminations), shown in the RACE LENGTH row
 
@@ -368,7 +375,7 @@ fn elim_first() -> f32 {
 }
 
 /// RACE MOD spinner index -> `IN_GAME_RACE_MOD` value. Eliminator keeps the value 2 so existing checks and old ini files stay valid.
-const RACE_MOD_VALUES: [i32; 3] = [0, 2, sectors::MODE_SECTORS];
+const RACE_MOD_VALUES: [i32; 5] = [0, 2, sectors::MODE_SECTORS, classes::MODE_CLASS, teams::MODE_TEAMS];
 
 fn race_mod_spinner_index(mode: i32) -> i32 {
     RACE_MOD_VALUES.iter().position(|&m| m == mode).unwrap_or(0) as i32
@@ -539,11 +546,31 @@ static OPT_SP_3: &[u8] = b"RANDOM\0";
 static mut OPTS_START_POS: [*const c_char; 4] = [ptr::null(); 4];
 
 static LBL_RACE_MOD: &[u8] = b"RACE MODE\0";
-static HLP_RACE_MOD: &[u8] = b"Standard, Eliminator (last man standing) or Sectors (race length = RACE LENGTH).\0";
+static HLP_RACE_MOD: &[u8] = b"Standard, Eliminator, Sectors, Class (you are ranked in your class) or Teams (team points).\0";
 static OPT_RM_0: &[u8] = b"STANDARD\0";
 static OPT_RM_1: &[u8] = b"ELIMINATOR\0";
 static OPT_RM_2: &[u8] = b"SECTORS\0";
-static mut OPTS_RACE_MOD: [*const c_char; 3] = [ptr::null(); 3];
+static OPT_RM_3: &[u8] = b"CLASS\0";
+static OPT_RM_4: &[u8] = b"TEAMS\0";
+static mut OPTS_RACE_MOD: [*const c_char; 5] = [ptr::null(); 5];
+
+// RACE TYPE (row id 7) is turned into these rows while CLASS or TEAMS is selected (the mode ignores CUP/OPEN).
+static LBL_CLASS_COUNT: &[u8] = b"CLASSES\0";
+static HLP_CLASS_COUNT: &[u8] = b"Classes on the track, yours included. Only your class is ranked; the field is split equally.\0";
+static OPT_CC_0: &[u8] = b"2 CLASSES\0";
+static OPT_CC_1: &[u8] = b"3 CLASSES\0";
+static mut OPTS_CLASS_COUNT: [*const c_char; 2] = [ptr::null(); 2];
+
+static LBL_TEAM_COUNT: &[u8] = b"TEAMS\0";
+static HLP_TEAM_COUNT: &[u8] = b"Number of equal teams (opponents are trimmed to fit). 1st place = number of cars in points, last = 1.\0";
+static OPT_TC_0: &[u8] = b"2 TEAMS\0";
+static OPT_TC_1: &[u8] = b"3 TEAMS\0";
+static OPT_TC_2: &[u8] = b"4 TEAMS\0";
+static OPT_TC_3: &[u8] = b"5 TEAMS\0";
+static OPT_TC_4: &[u8] = b"6 TEAMS\0";
+static OPT_TC_5: &[u8] = b"7 TEAMS\0";
+static OPT_TC_6: &[u8] = b"8 TEAMS\0";
+static mut OPTS_TEAM_COUNT: [*const c_char; 7] = [ptr::null(); 7];
 
 
 static LBL_GHOST: &[u8] = b"GHOST MODE\0";
@@ -603,8 +630,12 @@ fn ensure_ini_loaded() {
                             }
                             2 => IN_GAME_RACE_MOD.store(2, Ordering::Relaxed),
                             sectors::MODE_SECTORS => IN_GAME_RACE_MOD.store(sectors::MODE_SECTORS, Ordering::Relaxed),
+                            classes::MODE_CLASS => IN_GAME_RACE_MOD.store(classes::MODE_CLASS, Ordering::Relaxed),
+                            teams::MODE_TEAMS => IN_GAME_RACE_MOD.store(teams::MODE_TEAMS, Ordering::Relaxed),
                             _ => IN_GAME_RACE_MOD.store(0, Ordering::Relaxed),
                         },
+                        "class_count" => IN_GAME_CLASS_COUNT.store(val.clamp(0, 1), Ordering::Relaxed),
+                        "team_count" => IN_GAME_TEAM_COUNT.store(val.clamp(0, teams::TEAM_COUNTS.len() as i32 - 1), Ordering::Relaxed),
                         "ghost" => IN_GAME_GHOST.store(val.clamp(0, 1), Ordering::Relaxed),
                         "elim_time" => IN_GAME_ELIM_TIME.store(val.clamp(0, ELIM_SECONDS.len() as i32 - 1), Ordering::Relaxed),
                         "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
@@ -638,15 +669,19 @@ fn save_mod_ini() {
     let rm = match IN_GAME_RACE_MOD.load(Ordering::Relaxed) {
         2 => 2,
         sectors::MODE_SECTORS => sectors::MODE_SECTORS,
+        classes::MODE_CLASS => classes::MODE_CLASS,
+        teams::MODE_TEAMS => teams::MODE_TEAMS,
         _ => 0,
     };
+    let cc = IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, 1);
+    let tc = IN_GAME_TEAM_COUNT.load(Ordering::Relaxed).clamp(0, teams::TEAM_COUNTS.len() as i32 - 1);
     let gh = IN_GAME_GHOST.load(Ordering::Relaxed).clamp(0, 1);
     let et = IN_GAME_ELIM_TIME.load(Ordering::Relaxed).clamp(0, ELIM_SECONDS.len() as i32 - 1);
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
     let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed).clamp(0, 1);
     let mut body = format!(
-        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nghost={}\nelim_time={}\nui_scale={}\nui_filter={}\n",
-        rev, ai, sp, rm, gh, et, sc, uf
+        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nghost={}\nelim_time={}\nclass_count={}\nteam_count={}\nui_scale={}\nui_filter={}\n",
+        rev, ai, sp, rm, gh, et, cc, tc, sc, uf
     );
     // Keep lab overrides when the menu rewrites the ini (otherwise they would be lost on the first spinner change).
     for i in 0..5 {
@@ -772,6 +807,10 @@ unsafe fn capture_race_length_row(menu: usize) {
     RL_VAL.store(val, Ordering::Relaxed);
     RL_ORIG_COUNT.store(0, Ordering::Relaxed);
     RL_APPLIED.store(false, Ordering::Relaxed);
+    // A freshly built menu also has a fresh RACE TYPE row (even if the allocator reused its address).
+    RT_ROW.store(0, Ordering::Relaxed);
+    RT_ORIG_COUNT.store(0, Ordering::Relaxed);
+    RT_APPLIED.store(0, Ordering::Relaxed);
 }
 
 /// Writes the stock race length choice back to the player's setup (the engine overwrites it when the row value changes).
@@ -786,11 +825,138 @@ unsafe fn restore_setup_race_length(idx: i32) {
     }
 }
 
+// RACE TYPE (row id 7, written to `[setup+0x114]` by the engine) means nothing in CLASS and TEAMS (they choose the
+// field themselves), so it is turned into the CLASSES / TEAMS spinner the same way RACE LENGTH becomes ELIM TIME.
+static RT_ROW: AtomicUsize = AtomicUsize::new(0);
+static RT_ORIG_LABEL: AtomicUsize = AtomicUsize::new(0);
+static RT_ORIG_HELP: AtomicUsize = AtomicUsize::new(0);
+static RT_ORIG_OPTS: AtomicUsize = AtomicUsize::new(0);
+static RT_ORIG_COUNT: AtomicI32 = AtomicI32::new(0);
+static RT_STOCK_IDX: AtomicI32 = AtomicI32::new(0);
+/// 0 = stock RACE TYPE, 1 = CLASSES, 2 = TEAMS.
+static RT_APPLIED: AtomicI32 = AtomicI32::new(0);
+
+unsafe fn restore_setup_race_type(idx: i32) {
+    let Some(app) = safe_read_u32(0x004E_827C).map(|v| v as usize) else { return };
+    if app < 0x10000 {
+        return;
+    }
+    let Some(setup) = safe_read_u32(app + 0x2F394).map(|v| v as usize) else { return };
+    if setup >= 0x10000 && IsBadReadPtr((setup + 0x114) as *const c_void, 4) == 0 {
+        *((setup + 0x114) as *mut i32) = idx;
+    }
+}
+
+unsafe fn update_type_row(menu: usize) {
+    let n_items = (safe_read_u32(menu + 0x18).unwrap_or(0) as usize).min(20);
+    let mut found: Option<(usize, usize)> = None;
+    for i in 0..n_items {
+        if let Some(r) = safe_read_u32(menu + 0x1C + i * 4).map(|v| v as usize) {
+            if r >= 0x10000 && IsBadReadPtr(r as *const c_void, 0x20) == 0 && safe_read_u32(r) == Some(7) {
+                found = Some((i, r));
+                break;
+            }
+        }
+    }
+    let Some((index, row)) = found else {
+        RT_ROW.store(0, Ordering::Relaxed);
+        return;
+    };
+    if RT_ROW.load(Ordering::Relaxed) != row {
+        // The menu was rebuilt: forget what was captured from the previous row.
+        RT_ROW.store(row, Ordering::Relaxed);
+        RT_ORIG_COUNT.store(0, Ordering::Relaxed);
+        RT_APPLIED.store(0, Ordering::Relaxed);
+    }
+    let get_fn: MenuGetItemFn = std::mem::transmute(VA_MENU_GET_ITEM);
+    let val = get_fn(menu, 0, index as u32, 0);
+    if val < 0x10000 || IsBadReadPtr(val as *const c_void, 0x38) != 0 {
+        return;
+    }
+    if RT_ORIG_COUNT.load(Ordering::Relaxed) == 0 {
+        let cnt = *((val + 0x2C) as *const i32);
+        let opts = *((val + 0x30) as *const usize);
+        if cnt <= 0 || opts < 0x10000 {
+            return;
+        }
+        RT_ORIG_COUNT.store(cnt, Ordering::Relaxed);
+        RT_ORIG_OPTS.store(opts, Ordering::Relaxed);
+        RT_ORIG_LABEL.store(*((row + 4) as *const usize), Ordering::Relaxed);
+        RT_ORIG_HELP.store(*((row + 0x14) as *const usize), Ordering::Relaxed);
+        RT_STOCK_IDX.store(*((val + 0x28) as *const i32), Ordering::Relaxed);
+    }
+    let mode = IN_GAME_RACE_MOD.load(Ordering::Relaxed);
+    let want = if mode == classes::MODE_CLASS {
+        1
+    } else if mode == teams::MODE_TEAMS {
+        2
+    } else {
+        0
+    };
+    let applied = RT_APPLIED.load(Ordering::Relaxed);
+    let refresh: MenuRefreshItemFn = std::mem::transmute(VA_MENU_REFRESH_ITEM);
+    if want != 0 && applied != want {
+        init_static_option_tables();
+        if applied == 0 {
+            RT_STOCK_IDX.store(*((val + 0x28) as *const i32), Ordering::Relaxed);
+        }
+        let (lbl, hlp, cnt, opts, idx) = if want == 1 {
+            (
+                LBL_CLASS_COUNT.as_ptr() as usize,
+                HLP_CLASS_COUNT.as_ptr() as usize,
+                2,
+                ptr::addr_of!(OPTS_CLASS_COUNT) as usize,
+                IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, 1),
+            )
+        } else {
+            (
+                LBL_TEAM_COUNT.as_ptr() as usize,
+                HLP_TEAM_COUNT.as_ptr() as usize,
+                teams::TEAM_COUNTS.len() as i32,
+                ptr::addr_of!(OPTS_TEAM_COUNT) as usize,
+                IN_GAME_TEAM_COUNT.load(Ordering::Relaxed).clamp(0, teams::TEAM_COUNTS.len() as i32 - 1),
+            )
+        };
+        *((row + 4) as *mut usize) = lbl;
+        *((row + 0x14) as *mut usize) = hlp;
+        *((val + 0x2C) as *mut i32) = cnt;
+        *((val + 0x30) as *mut usize) = opts;
+        *((val + 0x28) as *mut i32) = idx;
+        RT_APPLIED.store(want, Ordering::Relaxed);
+        refresh(menu, 0, row);
+    } else if want == 0 && applied != 0 {
+        let stock = RT_STOCK_IDX.load(Ordering::Relaxed);
+        *((row + 4) as *mut usize) = RT_ORIG_LABEL.load(Ordering::Relaxed);
+        *((row + 0x14) as *mut usize) = RT_ORIG_HELP.load(Ordering::Relaxed);
+        *((val + 0x2C) as *mut i32) = RT_ORIG_COUNT.load(Ordering::Relaxed);
+        *((val + 0x30) as *mut usize) = RT_ORIG_OPTS.load(Ordering::Relaxed);
+        *((val + 0x28) as *mut i32) = stock;
+        restore_setup_race_type(stock);
+        RT_APPLIED.store(0, Ordering::Relaxed);
+        refresh(menu, 0, row);
+    } else if applied != 0 {
+        // The engine copies the spinner index into `[setup+0x114]` when it changes: read the choice, then put the
+        // stock race type back (the modes do not use it).
+        let idx = *((val + 0x28) as *const i32);
+        if applied == 1 {
+            if (0..2).contains(&idx) && idx != IN_GAME_CLASS_COUNT.load(Ordering::Relaxed) {
+                IN_GAME_CLASS_COUNT.store(idx, Ordering::Relaxed);
+                save_mod_ini();
+            }
+        } else if (0..teams::TEAM_COUNTS.len() as i32).contains(&idx) && idx != IN_GAME_TEAM_COUNT.load(Ordering::Relaxed) {
+            IN_GAME_TEAM_COUNT.store(idx, Ordering::Relaxed);
+            save_mod_ini();
+        }
+        restore_setup_race_type(RT_STOCK_IDX.load(Ordering::Relaxed));
+    }
+}
+
 /// Called every time the menu positions a window: swaps the RACE LENGTH row to match the selected RACE MOD.
 unsafe fn update_mode_rows(menu: usize) {
     if menu == 0 || menu != RL_MENU.load(Ordering::Relaxed) {
         return;
     }
+    update_type_row(menu);
     let row = RL_ROW.load(Ordering::Relaxed);
     let val = RL_VAL.load(Ordering::Relaxed);
     if row < 0x10000 || val < 0x10000 {
@@ -1011,6 +1177,18 @@ unsafe fn init_static_option_tables() {
         OPT_RM_0.as_ptr() as *const c_char,
         OPT_RM_1.as_ptr() as *const c_char,
         OPT_RM_2.as_ptr() as *const c_char,
+        OPT_RM_3.as_ptr() as *const c_char,
+        OPT_RM_4.as_ptr() as *const c_char,
+    ];
+    OPTS_CLASS_COUNT = [OPT_CC_0.as_ptr() as *const c_char, OPT_CC_1.as_ptr() as *const c_char];
+    OPTS_TEAM_COUNT = [
+        OPT_TC_0.as_ptr() as *const c_char,
+        OPT_TC_1.as_ptr() as *const c_char,
+        OPT_TC_2.as_ptr() as *const c_char,
+        OPT_TC_3.as_ptr() as *const c_char,
+        OPT_TC_4.as_ptr() as *const c_char,
+        OPT_TC_5.as_ptr() as *const c_char,
+        OPT_TC_6.as_ptr() as *const c_char,
     ];
     OPTS_GHOST = [OPT_GH_0.as_ptr() as *const c_char, OPT_GH_1.as_ptr() as *const c_char];
     OPTS_ELIM_TIME = [
@@ -1161,115 +1339,237 @@ unsafe extern "fastcall" fn hook_qr_queue_ai(
     1
 }
 
-// --- Full grid in CUP RACE: top up the driver pool so the player's class has enough drivers ---
+// --- Driver pool helpers (full grid in CUP RACE, CLASS and TEAMS modes) ---
 //
-// In CUP RACE the game only picks opponents of the player's class, and every `class_AI_*.bin` holds 24 drivers per
-// class (one of them disabled in class 2), so a 30-opponent race ended with at most 24 of them. Before the opponent
-// selection (0x439B20) runs, missing drivers are appended to the in-memory pool as copies of the enabled drivers of
-// that class. Copies get a unique name ("Dagger 2") and an id >= POOL_COPY_ID_BASE so they are recognised and
-// dropped again before the next race (the game reloads the pool from the .bin at every race start).
-unsafe fn top_up_driver_pool(app: usize) {
-    let Some(setup) = safe_read_u32(app + 0x2F394) else { return };
-    let setup = setup as usize;
-    let (Some(n_opp), Some(race_type), Some(player_cls)) = (
-        safe_read_u32(setup + 0x110),
-        safe_read_u32(setup + 0x114),
-        safe_read_u32(setup + 0x24),
-    ) else {
-        return;
-    };
+// The opponent selection (0x439B20) skips pool records whose flag (`rec+0`) is 0, and in CUP RACE it only accepts
+// drivers of the player's class. Every `class_AI_*.bin` holds 24 drivers per class (one of them disabled in class 2),
+// so a 30-opponent CUP race ended with at most 24 of them. The helpers below work on the in-memory pool only: they
+// append copies of existing drivers (unique name "<name> 2", id >= POOL_COPY_ID_BASE so the copies are recognised and
+// dropped before the next race, the game reloads the pool from the .bin at every race start) and let the CLASS and
+// TEAMS modes switch records on/off through the flag.
+
+pub(crate) struct PoolRef {
+    pub(crate) base: usize,
+    pub(crate) count: usize,
+}
+
+/// Validates the driver pool of `GameApp` and drops runtime copies left over from the previous race.
+pub(crate) unsafe fn pool_open(app: usize) -> Option<PoolRef> {
     let base = app + POOL_BASE_OFF;
     if IsBadReadPtr(base as *const c_void, POOL_CAPACITY * POOL_REC_SIZE) != 0 {
-        return;
+        return None;
     }
-    let Some(count0) = safe_read_u32(app + POOL_COUNT_OFF) else { return };
-    let mut count = count0 as usize;
+    let mut count = safe_read_u32(app + POOL_COUNT_OFF)? as usize;
     if count > POOL_CAPACITY {
-        return;
+        return None;
     }
-    // Drop copies left over from the previous race (they sit at the end of the array).
     while count > 0 && *((base + (count - 1) * POOL_REC_SIZE + 4) as *const u32) >= POOL_COPY_ID_BASE {
         count -= 1;
     }
     *((app + POOL_COUNT_OFF) as *mut u32) = count as u32;
+    Some(PoolRef { base, count })
+}
 
-    // Class used by the selection: custom classes (>= 10) map through [GameApp + class*4 + 0x20] -> [+0x96C].
-    let cls = if player_cls < 10 {
-        player_cls
-    } else {
-        let Some(cobj) = safe_read_u32(app + player_cls as usize * 4 + 0x20) else { return };
-        let Some(mapped) = safe_read_u32(cobj as usize + 0x96C) else { return };
-        mapped
-    };
-    let need = n_opp as usize;
-    if race_type != 0 {
+impl PoolRef {
+    pub(crate) fn rec(&self, i: usize) -> usize {
+        self.base + i * POOL_REC_SIZE
+    }
+
+    /// Indices of the enabled records (flag != 0) of AI class `cls`.
+    pub(crate) unsafe fn enabled_of(&self, cls: i32) -> Vec<usize> {
+        let mut v = Vec::new();
+        for i in 0..self.count {
+            let rec = self.rec(i);
+            if *(rec as *const u8) != 0 && *((rec + 0x20) as *const i32) == cls {
+                v.push(i);
+            }
+        }
+        v
+    }
+
+    /// Appends `add` copies of the enabled drivers of class `cls` (round robin, capped by the pool capacity).
+    /// Returns how many copies were added.
+    pub(crate) unsafe fn add_copies(&mut self, app: usize, cls: i32, add: usize) -> usize {
+        let src = self.enabled_of(cls);
+        let have = src.len();
+        if have == 0 || add == 0 {
+            return 0;
+        }
+        let add = add.min(POOL_CAPACITY - self.count);
+        for k in 0..add {
+            let s = self.rec(src[k % have]);
+            let d_index = self.count + k;
+            let d = self.rec(d_index);
+            std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, POOL_REC_SIZE);
+            *((d + 4) as *mut u32) = POOL_COPY_ID_BASE + d_index as u32;
+            // Unique name: "<name> <n>" with n = 2, 3, ... (the n-th appearance of that driver), at most 15 chars.
+            let name_ptr = (s + 8) as *const u8;
+            let mut name: Vec<u8> = Vec::with_capacity(POOL_NAME_FIELD);
+            for j in 0..POOL_NAME_FIELD {
+                let b = *name_ptr.add(j);
+                if b == 0 {
+                    break;
+                }
+                name.push(b);
+            }
+            let suffix = format!(" {}", k / have + 2);
+            let keep = CAR_NAME_MAX.saturating_sub(suffix.len()).min(name.len());
+            name.truncate(keep);
+            name.extend_from_slice(suffix.as_bytes());
+            let out = (d + 8) as *mut u8;
+            for j in 0..POOL_NAME_FIELD {
+                *out.add(j) = if j < name.len() { name[j] } else { 0 };
+            }
+        }
+        self.count += add;
+        *((app + POOL_COUNT_OFF) as *mut u32) = self.count as u32;
+        add
+    }
+}
+
+/// AI class id of the human player's class, mapped like the engine does at 0x439B20 (classes >= 10 go through
+/// `[[GameApp + class*4 + 0x20] + 0x96C]`).
+pub(crate) unsafe fn map_player_class(app: usize, player_cls: u32) -> Option<i32> {
+    if player_cls < 10 {
+        return Some(player_cls as i32);
+    }
+    let cobj = safe_read_u32(app + player_cls as usize * 4 + 0x20)?;
+    let mapped = safe_read_u32(cobj as usize + 0x96C)?;
+    Some(mapped as i32)
+}
+
+/// Fields of the race setup (`[GameApp+0x2F394]`) that the opponent selection reads.
+pub(crate) struct SetupInfo {
+    pub(crate) setup: usize,
+    pub(crate) n_opp: u32,
+    pub(crate) race_type: u32,
+    pub(crate) player_cls: u32,
+    pub(crate) skill: u32,
+}
+
+pub(crate) unsafe fn read_setup(app: usize) -> Option<SetupInfo> {
+    let setup = safe_read_u32(app + 0x2F394)? as usize;
+    Some(SetupInfo {
+        setup,
+        n_opp: safe_read_u32(setup + 0x110)?,
+        race_type: safe_read_u32(setup + 0x114)?,
+        player_cls: safe_read_u32(setup + 0x24)?,
+        skill: safe_read_u32(setup + 0x108)?,
+    })
+}
+
+/// Values a mode temporarily overrides in the setup while the opponents are selected.
+pub(crate) struct SetupRestore {
+    pub(crate) setup: usize,
+    pub(crate) race_type: u32,
+    pub(crate) n_opp: u32,
+}
+
+impl SetupRestore {
+    pub(crate) unsafe fn apply(&self) {
+        if IsBadReadPtr((self.setup + 0x110) as *const c_void, 8) == 0 {
+            *((self.setup + 0x110) as *mut u32) = self.n_opp;
+            *((self.setup + 0x114) as *mut u32) = self.race_type;
+        }
+    }
+}
+
+/// (CpEntry, Player) pairs in the order of `[CheckpointMgr+0x14]` (the order the minimap arrows are drawn in).
+/// Invalid slots give `(0, 0)` so the indices stay aligned.
+pub(crate) unsafe fn cp_roster(cp_mgr: usize) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    if cp_mgr < 0x10000 {
+        return v;
+    }
+    let count = (safe_read_u32(cp_mgr + 0x0C).unwrap_or(0) as usize).min(36);
+    let Some(arr) = safe_read_u32(cp_mgr + 0x14).map(|a| a as usize) else { return v };
+    if arr < 0x10000 {
+        return v;
+    }
+    for i in 0..count {
+        let mut item = (0usize, 0usize);
+        if let Some(entry) = safe_read_u32(arr + i * 4).map(|e| e as usize) {
+            if entry >= 0x10000 && IsBadReadPtr(entry as *const c_void, 0xB0) == 0 {
+                if let Some(car) = safe_read_u32(entry).map(|c| c as usize) {
+                    if car >= 0x10000 {
+                        if let Some(pl) = safe_read_u32(car + 0x0C).map(|p| p as usize) {
+                            if pl >= 0x10000 {
+                                item = (entry, pl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.push(item);
+    }
+    v
+}
+
+/// STANDARD / ELIMINATOR / SECTORS: in CUP RACE top the player's class up to the number of opponents.
+unsafe fn top_up_driver_pool(app: usize) {
+    let Some(si) = read_setup(app) else { return };
+    let Some(mut pool) = pool_open(app) else { return };
+    let need = si.n_opp as usize;
+    if si.race_type != 0 {
         // OPEN RACE: classes 0..9 with up to 30 drivers per class already cover 30 opponents.
         log_debug(&format!(
             "[BSR Mod] Driver pool: OPEN RACE, opponents={}, pool={} records (no top-up needed)",
-            need, count
+            need, pool.count
         ));
         return;
     }
-    let mut src: Vec<usize> = Vec::new();
-    for i in 0..count {
-        let rec = base + i * POOL_REC_SIZE;
-        if *(rec as *const u8) != 0 && *((rec + 0x20) as *const i32) == cls as i32 {
-            src.push(i);
-        }
-    }
-    let have = src.len();
+    let Some(cls) = map_player_class(app, si.player_cls) else { return };
+    let have = pool.enabled_of(cls).len();
     if have == 0 || have >= need {
         log_debug(&format!(
             "[BSR Mod] Driver pool: CUP RACE class {}, opponents={}, class drivers={}, pool={} records (no top-up)",
-            cls, need, have, count
+            cls, need, have, pool.count
         ));
         return;
     }
-    let add = (need - have).min(POOL_CAPACITY - count);
-    for k in 0..add {
-        let s = base + src[k % have] * POOL_REC_SIZE;
-        let d_index = count + k;
-        let d = base + d_index * POOL_REC_SIZE;
-        std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, POOL_REC_SIZE);
-        *((d + 4) as *mut u32) = POOL_COPY_ID_BASE + d_index as u32;
-        // Unique name: "<name> <n>" with n = 2, 3, ... (the n-th appearance of that driver), at most 15 chars.
-        let name_ptr = (s + 8) as *const u8;
-        let mut name: Vec<u8> = Vec::with_capacity(POOL_NAME_FIELD);
-        for j in 0..POOL_NAME_FIELD {
-            let b = *name_ptr.add(j);
-            if b == 0 {
-                break;
-            }
-            name.push(b);
-        }
-        let suffix = format!(" {}", k / have + 2);
-        let keep = CAR_NAME_MAX.saturating_sub(suffix.len()).min(name.len());
-        name.truncate(keep);
-        name.extend_from_slice(suffix.as_bytes());
-        let out = (d + 8) as *mut u8;
-        for j in 0..POOL_NAME_FIELD {
-            *out.add(j) = if j < name.len() { name[j] } else { 0 };
-        }
-    }
-    *((app + POOL_COUNT_OFF) as *mut u32) = (count + add) as u32;
+    let before = pool.count;
+    let added = pool.add_copies(app, cls, need - have);
     log_debug(&format!(
         "[BSR Mod] Driver pool: CUP RACE class {}, opponents={}, class drivers={} -> added {} copies, pool {} -> {} records{}",
         cls,
         need,
         have,
-        add,
-        count,
-        count + add,
-        if add < need - have { " (pool capacity reached)" } else { "" }
+        added,
+        before,
+        pool.count,
+        if added < need - have { " (pool capacity reached)" } else { "" }
     ));
 }
 
 type SelectOppFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
 
 unsafe extern "fastcall" fn hook_select_opponents(app: usize, _edx: usize, a1: usize, a2: usize) {
-    top_up_driver_pool(app);
+    let mode = IN_GAME_RACE_MOD.load(Ordering::Relaxed);
+    let mut restore: Option<SetupRestore> = None;
+    if mode == classes::MODE_CLASS {
+        restore = classes::prepare(app);
+    } else if mode == teams::MODE_TEAMS {
+        restore = teams::prepare(app);
+    }
+    if restore.is_none() {
+        top_up_driver_pool(app);
+    }
     let orig: SelectOppFn = std::mem::transmute(VA_SELECT_OPP);
     orig(app, 0, a1, a2);
+    if let Some(r) = restore {
+        r.apply();
+    }
+}
+
+/// Hook on the single `GameApp::ShowRaceResults` call of `Race::Update` (0x453D77): TEAMS regroups the classification
+/// just before the results table is built.
+unsafe extern "fastcall" fn hook_show_results(app: usize, _edx: usize) {
+    if teams::active() {
+        teams::on_show_results();
+    }
+    let orig: AppShowResultsFn = std::mem::transmute(VA_APP_SHOW_RACE_RESULTS);
+    orig(app, 0);
 }
 
 unsafe fn resolve_player_phys(player_obj: usize) -> usize {
@@ -1404,6 +1704,9 @@ unsafe fn restore_eliminated_car(race: usize, car: usize) {
 /// Hook on Race::SetupPodium (0x00440CFC -> 0x00457210):
 /// Restores 3D visibility of all hidden eliminated cars right before Podium places Top 3 on steps 1, 2, 3!
 unsafe extern "fastcall" fn hook_setup_podium(race: usize, _edx: usize) {
+    if teams::active() {
+        teams::on_podium();
+    }
     let mut to_show: Vec<usize> = Vec::new();
     if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
         let mut standings: Vec<(usize, u32, f32, u32)> = Vec::new();
@@ -1459,6 +1762,14 @@ unsafe extern "fastcall" fn hook_cp_update_pos(cp_mgr: usize, _edx: usize, dt: f
 
     if sectors::active() {
         sectors::after_update_positions(cp_mgr);
+        return;
+    }
+    if classes::active() {
+        classes::after_update_positions(cp_mgr);
+        return;
+    }
+    if teams::active() {
+        teams::after_update_positions(cp_mgr);
         return;
     }
     if IN_GAME_RACE_MOD.load(Ordering::Relaxed) != 2 || cp_mgr < 0x10000 {
@@ -2015,6 +2326,11 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
         entries.extend(q.drain(..).filter(|e| e.0 == race));
     }
 
+    // CLASS / TEAMS: the AI players exist but are not in the race yet (class lookup, team assignment, name tags).
+    let ai_players: Vec<usize> = entries.iter().map(|e| e.1).collect();
+    classes::on_grid(race, &ai_players, player);
+    teams::on_grid(race, &ai_players, player);
+
     let total = entries.len() + 1;
     let sp_mode = IN_GAME_START_POS.load(Ordering::Relaxed).clamp(0, 3);
     let target = match sp_mode {
@@ -2029,6 +2345,8 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
     let rmod_lbl = match IN_GAME_RACE_MOD.load(Ordering::Relaxed) {
         2 => "ELIMINATOR",
         sectors::MODE_SECTORS => "SECTORS",
+        classes::MODE_CLASS => "CLASS",
+        teams::MODE_TEAMS => "TEAMS",
         _ => "STANDARD",
     };
     let ghost_lbl = if IN_GAME_GHOST.load(Ordering::Relaxed) != 0 { " + GHOST" } else { "" };
@@ -2480,6 +2798,24 @@ fn push_chevron_tris(
     verts.push(itip); verts.push(inotch); verts.push(ir);
 }
 
+/// Arrow colours chosen by the active race mode (empty = stock colours).
+unsafe fn minimap_color_overrides() -> Vec<Option<u32>> {
+    let class_mode = classes::active();
+    if !class_mode && !teams::active() {
+        return Vec::new();
+    }
+    let race = CURRENT_RACE_PTR.load(Ordering::Relaxed);
+    if race < 0x10000 {
+        return Vec::new();
+    }
+    let Some(cp_mgr) = safe_read_u32(race + 0x6FC).map(|v| v as usize) else { return Vec::new() };
+    if class_mode {
+        classes::arrow_colors(cp_mgr)
+    } else {
+        teams::arrow_colors(cp_mgr)
+    }
+}
+
 unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
     if renderer < 0x10000 {
         return;
@@ -2503,7 +2839,9 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
     let screen_w = *((renderer + 0x0C) as *const i32) as f32;
     let screen_h = *((renderer + 0x10) as *const i32) as f32;
     let ui_s = current_ui_scale();
-    let mut cars: [(f32, f32, f32, u32, u8); 36] = [(0.0, 0.0, 0.0, 0, 0); 36];
+    // CLASS / TEAMS: colour per arrow, same order as the CpEntry array the engine drew the arrows from.
+    let overrides = minimap_color_overrides();
+    let mut cars: [(f32, f32, f32, u32, u8, Option<u32>); 36] = [(0.0, 0.0, 0.0, 0, 0, None); 36];
     let mut n_cars = 0usize;
     for i in 0..count {
         let base = MM_BSS_ITEMS + i * 16;
@@ -2521,7 +2859,8 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
                 && cy >= -8.0 && cy <= screen_h + 8.0
             {
                 let (_, _, prio) = role_argb_and_radius(role);
-                cars[n_cars] = (sx, sy, if ang.is_finite() { ang } else { 0.0 }, role, prio);
+                let ovr = overrides.get(i).copied().flatten();
+                cars[n_cars] = (sx, sy, if ang.is_finite() { ang } else { 0.0 }, role, prio, ovr);
                 n_cars += 1;
             }
         }
@@ -2532,8 +2871,9 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
     cars[..n_cars].sort_by_key(|c| c.4);
 
     let mut verts: Vec<D3dTlVertex> = Vec::with_capacity(n_cars * 12);
-    for &(sx, sy, ang, role, _) in &cars[..n_cars] {
-        let (argb, base_r, _) = role_argb_and_radius(role);
+    for &(sx, sy, ang, role, _, ovr) in &cars[..n_cars] {
+        let (stock_argb, base_r, _) = role_argb_and_radius(role);
+        let argb = ovr.unwrap_or(stock_argb);
         let cx = sx * ui_s;
         let cy = screen_h - (sy + 3.0) * ui_s;
         let win_ang = -ang;
@@ -2662,6 +3002,8 @@ unsafe extern "fastcall" fn hook_minimap_draw_sprites(
         draw_d3d_minimap_arrows(renderer);
         // Drawn once per frame (this branch), after the dots batch, so the ring markers land on top of the dots.
         sectors::draw_panel(renderer);
+        classes::draw_panel(renderer);
+        teams::draw_panel(renderer);
     }
     draw_race_mod_hud_banner(renderer);
 }
@@ -2745,6 +3087,9 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
     if site_calls(VA_CALL_SELECT_OPP, VA_SELECT_OPP) {
         patch_rel32(VA_CALL_SELECT_OPP, 0xE8, hook_select_opponents as *const () as usize);
+    }
+    if site_calls(VA_CALL_SHOW_RESULTS, VA_APP_SHOW_RACE_RESULTS) {
+        patch_rel32(VA_CALL_SHOW_RESULTS, 0xE8, hook_show_results as *const () as usize);
     }
     patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
     patch_rel32(VA_CALL_CP_UPDATE_POS, 0xE8, hook_cp_update_pos as *const () as usize);
