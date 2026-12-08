@@ -4,4 +4,4 @@ version = 4
 
 [[package]]
 name = "bsr_modmenu"
-version = "0.1.0"
+version = "1.0.0"

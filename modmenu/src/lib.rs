@@ -20,58 +20,14 @@ use std::time::{Duration, Instant};
 
 mod classes;
 mod hudlist;
+mod livemenu;
 mod sectors;
 mod teams;
 
 // --- Minimal Win32 FFI ---
 type HModule = *mut c_void;
-type HInstance = *mut c_void;
-type HWnd = *mut c_void;
-type HDc = *mut c_void;
-type HBrush = *mut c_void;
-type HFont = *mut c_void;
-type HGdiObj = *mut c_void;
 type FarProc = *const c_void;
-type LResult = isize;
-type WParam = usize;
-type LParam = isize;
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct Rect {
-    left: i32,
-    top: i32,
-    right: i32,
-    bottom: i32,
-}
-
-#[repr(C)]
-struct PaintStruct {
-    hdc: HDc,
-    f_erase: i32,
-    rc_paint: Rect,
-    f_restore: i32,
-    f_inc_update: i32,
-    rgb_reserved: [u8; 32],
-}
-
-#[repr(C)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-struct Msg {
-    hwnd: HWnd,
-    message: u32,
-    w_param: WParam,
-    l_param: LParam,
-    time: u32,
-    pt: Point,
-}
-
-type WndProc = unsafe extern "system" fn(HWnd, u32, WParam, LParam) -> LResult;
 type TopLevelExceptionFilter = unsafe extern "system" fn(*const ExceptionPointers) -> i32;
 
 #[repr(C)]
@@ -90,25 +46,10 @@ struct ExceptionPointers {
     context_record: *const u8,
 }
 
-#[repr(C)]
-struct WndClassA {
-    style: u32,
-    lpfn_wnd_proc: WndProc,
-    cb_cls_extra: c_int,
-    cb_wnd_extra: c_int,
-    h_instance: HInstance,
-    h_icon: *mut c_void,
-    h_cursor: *mut c_void,
-    hbr_background: HBrush,
-    lpsz_menu_name: *const c_char,
-    lpsz_class_name: *const c_char,
-}
-
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryA(lp_lib_file_name: *const c_char) -> HModule;
     fn GetProcAddress(h_module: HModule, lp_proc_name: *const c_char) -> FarProc;
-    fn GetModuleHandleA(lp_module_name: *const c_char) -> HInstance;
     fn Beep(dw_freq: u32, dw_duration: u32) -> i32;
     fn IsBadReadPtr(lp: *const c_void, ucb: usize) -> i32;
     fn SetUnhandledExceptionFilter(filter: Option<TopLevelExceptionFilter>) -> *mut c_void;
@@ -121,86 +62,7 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn GetAsyncKeyState(v_key: c_int) -> i16;
-    fn RegisterClassA(lp_wnd_class: *const WndClassA) -> u16;
-    fn CreateWindowExA(
-        dw_ex_style: u32,
-        lp_class_name: *const c_char,
-        lp_window_name: *const c_char,
-        dw_style: u32,
-        x: c_int,
-        y: c_int,
-        n_width: c_int,
-        n_height: c_int,
-        h_wnd_parent: HWnd,
-        h_menu: *mut c_void,
-        h_instance: HInstance,
-        lp_param: *mut c_void,
-    ) -> HWnd;
-    fn DefWindowProcA(hwnd: HWnd, msg: u32, w: WParam, l: LParam) -> LResult;
-    fn SetLayeredWindowAttributes(hwnd: HWnd, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
-    fn ShowWindow(hwnd: HWnd, n_cmd_show: c_int) -> i32;
-    fn SetWindowPos(
-        hwnd: HWnd,
-        hwnd_insert_after: HWnd,
-        x: c_int,
-        y: c_int,
-        cx: c_int,
-        cy: c_int,
-        u_flags: u32,
-    ) -> i32;
-    fn InvalidateRect(hwnd: HWnd, lp_rect: *const Rect, b_erase: i32) -> i32;
-    fn PeekMessageA(lp_msg: *mut Msg, hwnd: HWnd, min: u32, max: u32, remove: u32) -> i32;
-    fn TranslateMessage(lp_msg: *const Msg) -> i32;
-    fn DispatchMessageA(lp_msg: *const Msg) -> LResult;
-    fn BeginPaint(hwnd: HWnd, lp_paint: *mut PaintStruct) -> HDc;
-    fn EndPaint(hwnd: HWnd, lp_paint: *const PaintStruct) -> i32;
-    fn FillRect(hdc: HDc, lprc: *const Rect, hbr: HBrush) -> c_int;
-    fn DrawTextA(hdc: HDc, lpch_text: *const c_char, cch_text: c_int, lprc: *mut Rect, format: u32) -> c_int;
 }
-
-#[link(name = "gdi32")]
-extern "system" {
-    fn CreateSolidBrush(color: u32) -> HBrush;
-    fn CreateFontA(
-        c_height: c_int,
-        c_width: c_int,
-        c_escapement: c_int,
-        c_orientation: c_int,
-        c_weight: c_int,
-        b_italic: u32,
-        b_underline: u32,
-        b_strike_out: u32,
-        i_char_set: u32,
-        i_out_precision: u32,
-        i_clip_precision: u32,
-        i_quality: u32,
-        i_pitch_and_family: u32,
-        psz_face_name: *const c_char,
-    ) -> HFont;
-    fn SelectObject(hdc: HDc, h: HGdiObj) -> HGdiObj;
-    fn DeleteObject(ho: HGdiObj) -> i32;
-    fn SetBkMode(hdc: HDc, mode: c_int) -> c_int;
-    fn SetTextColor(hdc: HDc, color: u32) -> u32;
-}
-
-const WS_POPUP: u32 = 0x8000_0000;
-const WS_EX_TOPMOST: u32 = 0x0000_0008;
-const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
-const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
-const WS_EX_LAYERED: u32 = 0x0008_0000;
-const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-const LWA_ALPHA: u32 = 0x02;
-const SW_HIDE: c_int = 0;
-const SW_SHOWNOACTIVATE: c_int = 4;
-const SWP_NOMOVE: u32 = 0x0002;
-const SWP_NOACTIVATE: u32 = 0x0010;
-const HWND_TOPMOST: HWnd = (-1isize) as HWnd;
-const WM_PAINT: u32 = 0x000F;
-const PM_REMOVE: u32 = 0x0001;
-const TRANSPARENT: c_int = 1;
-const DT_LEFT: u32 = 0x0000;
-const DT_RIGHT: u32 = 0x0002;
-const DT_NOPREFIX: u32 = 0x0800;
 
 const VK_INSERT: c_int = 0x2D;
 const VK_NUMPAD2: c_int = 0x62;
@@ -208,10 +70,6 @@ const VK_NUMPAD4: c_int = 0x64;
 const VK_NUMPAD5: c_int = 0x65;
 const VK_NUMPAD6: c_int = 0x66;
 const VK_NUMPAD8: c_int = 0x68;
-
-const fn rgb(r: u32, g: u32, b: u32) -> u32 {
-    r | (g << 8) | (b << 16)
-}
 
 // 0-based f64 indices inside Model 2 (`bamms_*_high.bin`, 2743 doubles)
 const IDX_CGRAV_Z: usize = 0x0238 / 8;
@@ -3170,6 +3028,7 @@ unsafe extern "fastcall" fn hook_minimap_draw_sprites(
         sectors::draw_panel(renderer);
         classes::draw_panel(renderer);
         teams::draw_panel(renderer);
+        livemenu::draw_panel(renderer);
     }
     draw_race_mod_hud_banner(renderer);
 }
@@ -3342,28 +3201,6 @@ fn cfg_lock() -> &'static Mutex<ModConfig> {
     CONFIG.get_or_init(|| Mutex::new(ModConfig::default()))
 }
 
-struct ToastState {
-    text: String,
-    until: Option<Instant>,
-}
-static TOAST: OnceLock<Mutex<ToastState>> = OnceLock::new();
-
-fn toast_lock() -> &'static Mutex<ToastState> {
-    TOAST.get_or_init(|| {
-        Mutex::new(ToastState {
-            text: String::new(),
-            until: None,
-        })
-    })
-}
-
-fn show_toast(msg: &str) {
-    if let Ok(mut t) = toast_lock().lock() {
-        t.text = msg.to_string();
-        t.until = Some(Instant::now() + Duration::from_millis(2400));
-    }
-}
-
 #[derive(Clone, Copy)]
 struct CarBaseline {
     tc_mx: f64,
@@ -3530,131 +3367,6 @@ fn clamp_round(v: f64, min: f64, max: f64) -> f64 {
     (c * 100.0).round() / 100.0
 }
 
-unsafe extern "system" fn overlay_wnd_proc(
-    hwnd: HWnd,
-    msg: u32,
-    w: WParam,
-    l: LParam,
-) -> LResult {
-    if msg == WM_PAINT {
-        let mut ps: PaintStruct = std::mem::zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        let menu_open = MENU_OPEN.load(Ordering::Relaxed);
-
-        let bg_brush = CreateSolidBrush(rgb(20, 23, 32));
-        let border_brush = CreateSolidBrush(rgb(59, 158, 255));
-        let sel_brush = CreateSolidBrush(rgb(42, 74, 118));
-
-        let full_rc = ps.rc_paint;
-        FillRect(hdc, &full_rc, border_brush);
-        let inner_rc = Rect {
-            left: full_rc.left + 2,
-            top: full_rc.top + 2,
-            right: full_rc.right - 2,
-            bottom: full_rc.bottom - 2,
-        };
-        FillRect(hdc, &inner_rc, bg_brush);
-
-        SetBkMode(hdc, TRANSPARENT);
-        let title_font = CreateFontA(
-            18, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0,
-            b"Segoe UI\0".as_ptr() as *const c_char,
-        );
-        let body_font = CreateFontA(
-            16, 0, 0, 0, 500, 0, 0, 0, 0, 0, 0, 5, 0,
-            b"Segoe UI\0".as_ptr() as *const c_char,
-        );
-        let small_font = CreateFontA(
-            13, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0,
-            b"Segoe UI\0".as_ptr() as *const c_char,
-        );
-
-        if menu_open {
-            let c = *cfg_lock().lock().unwrap();
-            let old_f = SelectObject(hdc, title_font);
-            SetTextColor(hdc, rgb(95, 195, 255));
-            let title = b"BSR LIVE MOD MENU  [Insert]\0";
-            let mut trc = Rect { left: 12, top: 8, right: 350, bottom: 30 };
-            DrawTextA(hdc, title.as_ptr() as *const c_char, -1, &mut trc, DT_LEFT | DT_NOPREFIX);
-
-            let rows: [(String, String, bool); MENU_ITEMS] = [
-                ("Moc silnika (Moment)".into(), format!("< {:.2}x >", c.torque_mul), (c.torque_mul - 1.0).abs() > 0.01),
-                ("Maks. obroty (RPM)".into(), format!("< {:.2}x >", c.rpm_mul), (c.rpm_mul - 1.0).abs() > 0.01),
-                ("Grawitacja".into(), if c.gravity <= 0.01 { "< Stock >".into() } else { format!("< {:.1} m/s2 >", c.gravity) }, c.gravity > 0.01),
-                ("Naped".into(), format!("< {} >", drive_label(c.drive_mode)), c.drive_mode != 0),
-                ("Przyczepnosc PRZOD".into(), format!("< {:.2}x >", c.front_grip), (c.front_grip - 1.0).abs() > 0.01),
-                ("Przyczepnosc TYL".into(), format!("< {:.2}x >", c.rear_grip), (c.rear_grip - 1.0).abs() > 0.01),
-                ("Skret / Kat skretu".into(), format!("< {:.2}x >", c.steer_mul), (c.steer_mul - 1.0).abs() > 0.01),
-                ("Sila hamulcow".into(), format!("< {:.2}x >", c.brake_mul), (c.brake_mul - 1.0).abs() > 0.01),
-                ("Preset: DRIFT (RWD)".into(), "[Num 5]".into(), false),
-                ("Reset wszystkiego".into(), "[Num 5]".into(), false),
-            ];
-
-            SelectObject(hdc, body_font);
-            for (idx, (label, val, modified)) in rows.iter().enumerate() {
-                let y = 36 + (idx as i32) * 23;
-                if idx == c.selected {
-                    let hrc = Rect { left: 6, top: y - 1, right: 354, bottom: y + 21 };
-                    FillRect(hdc, &hrc, sel_brush);
-                }
-                SetTextColor(
-                    hdc,
-                    if idx == c.selected {
-                        rgb(255, 255, 255)
-                    } else if *modified {
-                        rgb(120, 240, 160)
-                    } else {
-                        rgb(215, 220, 232)
-                    },
-                );
-                let mut l_c = label.as_bytes().to_vec();
-                l_c.push(0);
-                let mut lrc = Rect { left: 14, top: y, right: 215, bottom: y + 20 };
-                DrawTextA(hdc, l_c.as_ptr() as *const c_char, -1, &mut lrc, DT_LEFT | DT_NOPREFIX);
-
-                SetTextColor(
-                    hdc,
-                    if *modified { rgb(120, 240, 160) } else { rgb(150, 205, 255) },
-                );
-                let mut v_c = val.as_bytes().to_vec();
-                v_c.push(0);
-                let mut vrc = Rect { left: 215, top: y, right: 348, bottom: y + 20 };
-                DrawTextA(hdc, v_c.as_ptr() as *const c_char, -1, &mut vrc, DT_RIGHT | DT_NOPREFIX);
-            }
-
-            SelectObject(hdc, small_font);
-            SetTextColor(hdc, rgb(150, 160, 180));
-            let help = b"Num 8/2: Wybor  |  Num 4/6: Zmiana  |  Num 5: Akcja/Reset\0";
-            let mut hrc = Rect { left: 12, top: 272, right: 352, bottom: 292 };
-            DrawTextA(hdc, help.as_ptr() as *const c_char, -1, &mut hrc, DT_LEFT | DT_NOPREFIX);
-
-            SelectObject(hdc, old_f);
-        } else {
-            let old_f = SelectObject(hdc, title_font);
-            SetTextColor(hdc, rgb(120, 240, 160));
-            let msg_text = toast_lock()
-                .lock()
-                .map(|t| t.text.clone())
-                .unwrap_or_default();
-            let mut cstr = msg_text.into_bytes();
-            cstr.push(0);
-            let mut trc = Rect { left: 14, top: 10, right: 350, bottom: 38 };
-            DrawTextA(hdc, cstr.as_ptr() as *const c_char, -1, &mut trc, DT_LEFT | DT_NOPREFIX);
-            SelectObject(hdc, old_f);
-        }
-
-        DeleteObject(title_font);
-        DeleteObject(body_font);
-        DeleteObject(small_font);
-        DeleteObject(bg_brush);
-        DeleteObject(border_brush);
-        DeleteObject(sel_brush);
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
-    DefWindowProcA(hwnd, msg, w, l)
-}
-
 unsafe fn resolve(h: HModule, name: &[u8]) -> FarProc {
     let p = GetProcAddress(h, name.as_ptr() as *const c_char);
     if p.is_null() {
@@ -3675,7 +3387,7 @@ fn orig() -> &'static OrigFns {
         log_debug("=== BSR Mod Suite Runtime v1.0 initialized ===");
         install_early_hooks();
         ensure_ini_loaded();
-        start_overlay_thread();
+        livemenu::start_input_thread();
         // HD minimap arrows now render natively inside Direct3D 7 (works in Fullscreen AND Windowed!)
         OrigFns {
             set_earth_data: std::mem::transmute(resolve(h, b"bamms_SetEarthDataFunction\0")),
@@ -3748,135 +3460,6 @@ fn activate_selected(c: &mut ModConfig) {
         }
         _ => {}
     }
-}
-
-fn start_overlay_thread() {
-    if THREAD_STARTED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    thread::spawn(|| unsafe {
-        let hinst = GetModuleHandleA(ptr::null());
-        let cls_name = b"BSRModMenuNumpad\0";
-        let wc = WndClassA {
-            style: 0,
-            lpfn_wnd_proc: overlay_wnd_proc,
-            cb_cls_extra: 0,
-            cb_wnd_extra: 0,
-            h_instance: hinst,
-            h_icon: ptr::null_mut(),
-            h_cursor: ptr::null_mut(),
-            hbr_background: ptr::null_mut(),
-            lpsz_menu_name: ptr::null(),
-            lpsz_class_name: cls_name.as_ptr() as *const c_char,
-        };
-        RegisterClassA(&wc);
-
-        let hwnd = CreateWindowExA(
-            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-            cls_name.as_ptr() as *const c_char,
-            b"BSR Mod Menu\0".as_ptr() as *const c_char,
-            WS_POPUP,
-            400,
-            18,
-            360,
-            298,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            hinst,
-            ptr::null_mut(),
-        );
-        if !hwnd.is_null() {
-            SetLayeredWindowAttributes(hwnd, 0, 230, LWA_ALPHA);
-        }
-
-        show_toast("BSR Mod Suite v1.0 gotowe! [Insert]");
-
-        let keys = [VK_INSERT, VK_NUMPAD8, VK_NUMPAD2, VK_NUMPAD4, VK_NUMPAD6, VK_NUMPAD5];
-        let mut prev = [false; 6];
-        let mut visible = false;
-        let mut last_menu_open = false;
-
-        loop {
-            let mut msg: Msg = std::mem::zeroed();
-            while PeekMessageA(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                TranslateMessage(&msg);
-                DispatchMessageA(&msg);
-            }
-
-            let mut dirty = false;
-            let is_open = MENU_OPEN.load(Ordering::Relaxed);
-
-            for (i, &vk) in keys.iter().enumerate() {
-                let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
-                if down && !prev[i] {
-                    if vk == VK_INSERT {
-                        let next = !is_open;
-                        MENU_OPEN.store(next, Ordering::Relaxed);
-                        Beep(if next { 880 } else { 520 }, 45);
-                        dirty = true;
-                    } else if is_open {
-                        let mut c = cfg_lock().lock().unwrap();
-                        match vk {
-                            VK_NUMPAD8 => {
-                                c.selected = (c.selected + MENU_ITEMS - 1) % MENU_ITEMS;
-                                Beep(620, 25);
-                            }
-                            VK_NUMPAD2 => {
-                                c.selected = (c.selected + 1) % MENU_ITEMS;
-                                Beep(560, 25);
-                            }
-                            VK_NUMPAD4 => {
-                                adjust_selected(&mut c, -1.0);
-                                Beep(480, 25);
-                            }
-                            VK_NUMPAD6 => {
-                                adjust_selected(&mut c, 1.0);
-                                Beep(720, 25);
-                            }
-                            VK_NUMPAD5 => {
-                                activate_selected(&mut c);
-                                Beep(900, 50);
-                            }
-                            _ => {}
-                        }
-                        dirty = true;
-                    }
-                }
-                prev[i] = down;
-            }
-
-            if !hwnd.is_null() {
-                let menu_open = MENU_OPEN.load(Ordering::Relaxed);
-                let toast_active = toast_lock()
-                    .lock()
-                    .ok()
-                    .and_then(|t| t.until)
-                    .map(|u| Instant::now() < u)
-                    .unwrap_or(false);
-                let should_show = menu_open || toast_active;
-
-                if should_show {
-                    let h = if menu_open { 298 } else { 42 };
-                    if !visible || menu_open != last_menu_open {
-                        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 360, h, SWP_NOMOVE | SWP_NOACTIVATE);
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        visible = true;
-                        last_menu_open = menu_open;
-                        dirty = true;
-                    }
-                    if dirty {
-                        InvalidateRect(hwnd, ptr::null(), 1);
-                    }
-                } else if visible {
-                    ShowWindow(hwnd, SW_HIDE);
-                    visible = false;
-                }
-            }
-
-            sync_menu_spinner_values();
-            thread::sleep(Duration::from_millis(30));
-        }
-    });
 }
 
 unsafe fn apply_live_mods(model_data_ptr: usize) {

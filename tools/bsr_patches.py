@@ -305,63 +305,11 @@ def _make_arrow_bitmap(angle_deg: float) -> list[list[int]]:
     return out
 
 
-def ensure_hd_arrow_tga(game_root: Path, overwrite: bool = False) -> Path:
-    """Create sleek anti-aliased 32x32 HD racing arrow TGA at Data\\minimap_arrow.tga (editable by user!)."""
-    tga_path = game_root / "Data" / "minimap_arrow.tga"
-    if tga_path.exists() and not overwrite:
-        return tga_path
-    w = h = 32
-    rgba = bytearray(w * h * 4)
-    poly_outer = [(13.8, 0.0), (-11.2, 11.2), (-6.2, 0.0), (-11.2, -11.2)]
-    poly_inner = [(10.2, 0.0), (-8.5, 7.6), (-3.8, 0.0), (-8.5, -7.6)]
-
-    def pt_in_poly(px: float, py: float, poly: list[tuple[float, float]]) -> bool:
-        inside = False
-        n = len(poly)
-        for i in range(n):
-            x1, y1 = poly[i]
-            x2, y2 = poly[(i + 1) % n]
-            if ((y1 > py) != (y2 > py)) and (px < (x2 - x1) * (py - y1) / (y2 - y1 + 1e-9) + x1):
-                inside = not inside
-        return inside
-
-    ss = 4
-    for y in range(h):
-        for x in range(w):
-            in_o = in_i = 0
-            for sy in range(ss):
-                for sx in range(ss):
-                    px = (x + (sx + 0.5) / ss) - 15.5
-                    py = (y + (sy + 0.5) / ss) - 15.5
-                    if pt_in_poly(px, py, poly_outer):
-                        in_o += 1
-                    if pt_in_poly(px, py, poly_inner):
-                        in_i += 1
-            ao = in_o / (ss * ss)
-            ai = in_i / (ss * ss)
-            if ao > 0.0:
-                v = int(20 * (1.0 - ai / ao) + 255 * (ai / ao))
-                a = int(round(ao * 255))
-                off = (y * w + x) * 4
-                rgba[off:off + 4] = bytes([v, v, v, a])
-
-    hdr = struct.pack("<BBBHHBHHHHBB", 0, 0, 2, 0, 0, 0, 0, 0, w, h, 32, 0x28)
-    bgra = bytearray(w * h * 4)
-    for i in range(0, w * h * 4, 4):
-        bgra[i] = rgba[i + 2]
-        bgra[i + 1] = rgba[i + 1]
-        bgra[i + 2] = rgba[i]
-        bgra[i + 3] = rgba[i + 3]
-    tga_path.write_bytes(hdr + bgra)
-    return tga_path
-
-
 def upgrade_minimap_font(game_root: Path, mode: str = "numbers") -> list[Path]:
-    """Update font_minimap.fsp (Maps_high & Maps_low) and Data\\minimap_arrow.tga for 'numbers', 'arrows', or 'oem'."""
+    """Update font_minimap.fsp (Maps_high & Maps_low) for 'numbers', 'arrows', or 'oem'."""
     updated: list[Path] = []
     if mode == "arrows":
-        updated.append(ensure_hd_arrow_tga(game_root, overwrite=False))
-        # Restore OEM font_minimap.fsp so Time Trial icons stay crisp while HD overlay draws arrows!
+        # Arrows are drawn as vectors by bamms.dll (Direct3D 7); restore the OEM font_minimap.fsp so Time Trial icons stay crisp.
         for sub in ("Maps_high", "Maps_low"):
             src = game_root / "!Backup_oem" / "Data" / sub / "font_minimap.fsp"
             dst = game_root / "Data" / sub / "font_minimap.fsp"
