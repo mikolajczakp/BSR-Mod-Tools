@@ -100,3 +100,7 @@ Known limitations:
 - 31 cars is the current maximum. The engine allocates 32 car slots.
 
 See [CHANGELOG.md](CHANGELOG.md) for the release history.
+
+## License
+
+[MIT](LICENSE). The license covers the code and documentation in this repository only. Big Scale Racing and its files belong to their owners.
