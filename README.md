@@ -22,7 +22,7 @@ All options appear as extra rows in the game's own menus (**QUICK RACE**, **TIME
 | **31 cars in every race** | Up to 30 opponents in OPEN RACE and in CUP RACE. The stock game limits CUP RACE to 24 opponents because each class has only 24 drivers. The mod tops up the driver pool in memory (copies of the class drivers with unique names). Game data files are not changed. |
 | **DIRECTION** | `NORMAL` / `REVERSE`. Every track can be driven backwards. Reverse tracks use their own start grid (`*_meta_rev.fso`). |
 | **RACE MODE** | `STANDARD`, `ELIMINATOR`, `SECTORS`, `CLASS`, `TEAMS`. See [docs/race-modes.md](docs/race-modes.md). |
-| **AI SKILL** | Five levels, `EASY` to `NIGHTMARE`, with a measurable change in engine torque of AI cars. |
+| **AI SKILL** | Five levels, `EASY` to `NIGHTMARE`. Difficulty comes from the AI's driving style only (throttle limits, rubber-banding, cornering speed, braking distance). No level gives the AI extra engine power. `NORMAL` is the original game AI and `EASY` also has a weaker engine. |
 | **START POS** | `BACK` / `MIDDLE` / `FRONT` / `RANDOM`. |
 | **GHOST MODE** | Cars do not collide with each other. Works in every race mode. |
 | **UI SCALE / UI FILTER** | 100% to 200% HUD and menu scale, sharp or smooth scaling, for HD displays. |

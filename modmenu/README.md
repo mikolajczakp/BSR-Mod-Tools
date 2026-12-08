@@ -17,7 +17,7 @@ The result is `target/i686-pc-windows-msvc/release/bamms.dll`. The build has no 
 
 | File | Content |
 | :--- | :--- |
-| `src/lib.rs` | DLL entry, forwarding of the original exports, memory hooks, extra menu rows and `bsr_mod.ini`, Eliminator, Ghost, driver pool (31 cars), AI difficulty (engine torque of AI cars), minimap arrows, live physics settings. |
+| `src/lib.rs` | DLL entry, forwarding of the original exports, memory hooks, extra menu rows and `bsr_mod.ini`, Eliminator, Ghost, driver pool (31 cars), AI difficulty (preset files, EASY engine handicap), minimap arrows, live physics settings. |
 | `src/sectors.rs` | SECTORS mode. Also the shared Direct3D 7 drawing helpers (`draw_tris`, `push_quad`, `text_extent`) used by every HUD panel. |
 | `src/classes.rs` | CLASS mode (class mix, grid order, ranking inside the player's class). |
 | `src/teams.rs` | TEAMS mode (teams, skins, place points, regrouped results). |

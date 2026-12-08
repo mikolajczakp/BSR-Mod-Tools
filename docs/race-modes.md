@@ -10,7 +10,7 @@ Row order in QUICK RACE: `CLASS`, `TEAM`, `TRACK`, `DIRECTION`, `RACE MODE`, `RA
 | Option | Values | Notes |
 | :--- | :--- | :--- |
 | `DIRECTION` | `NORMAL`, `REVERSE` | `REVERSE` drives the track backwards and uses `<track>_meta_rev.fso`, a reversed track file with its own 32-position grid. Edit the grids in the Mod Suite, tab *Tory i Siatka*. |
-| `AI SKILL` | `EASY` to `NIGHTMARE` | Selects one of five generated `class_AI` presets and scales the engine torque of AI cars (about 0.78x, 1.00x, 1.06x, 1.13x, 1.22x). |
+| `AI SKILL` | `EASY` to `NIGHTMARE` | Selects one of five generated `class_AI` presets. `NORMAL (OEM)` is the unmodified game AI. `EASY` drives with lower throttle limits and slower corners and has 0.78x engine torque. `HARD` removes the throttle limits and the rubber-banding (the AI no longer slows down when it is ahead). `EXPERT` adds faster corners (1.08x). `NIGHTMARE` adds faster corners (1.15x) and a longer braking distance (1.25x), the best combination measured. No level gives the AI more engine power than the stock car. |
 | `START POS` | `BACK`, `MIDDLE`, `FRONT`, `RANDOM` | Player grid slot. In `CLASS` mode it applies inside the player's own class block. |
 | `GHOST MODE` | `OFF`, `ON` | No car-to-car collisions. Walls and track stay solid. Works with every race mode. |
 | `OPPONENTS` | up to 30 | 31 cars including the player. In CUP RACE the mod tops up the in-memory driver pool, so the stock limit of 24 per class does not apply. |
