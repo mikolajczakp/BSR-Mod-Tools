@@ -30,10 +30,7 @@ from bsr_patches import (
 )
 from bsr_reverse import (
     build_permanent_reverse_tracks,
-    get_track_meta_info,
-    prepare_normal_track_32,
-    restore_track_meta,
-    reverse_track_meta,
+    get_track_pair_info,
 )
 from bsr_track_editor import TrackEditorWindow
 from bsr_physics import (
@@ -68,7 +65,7 @@ class BSRModSuite(tk.Tk):
         self._build_ui()
         self._load_physics_ui()
         self._load_materials_ui()
-        self._refresh_reverse_ui()
+        self._refresh_tracks_ui()
         self._refresh_ai_status()
         self._refresh_patch_status()
         self._load_fsp_folder()
@@ -99,21 +96,21 @@ class BSRModSuite(tk.Tk):
         self.nb.pack(fill="both", expand=True, padx=12, pady=(12, 6))
 
         self.tab_phys = ttk.Frame(self.nb, style="Card.TFrame")
-        self.tab_rev = ttk.Frame(self.nb, style="Card.TFrame")
+        self.tab_trk = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_ai = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_mat = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_patch = ttk.Frame(self.nb, style="Card.TFrame")
         self.tab_dec = ttk.Frame(self.nb, style="Card.TFrame")
 
         self.nb.add(self.tab_phys, text="Fizyka Aut")
-        self.nb.add(self.tab_rev, text="Tory Wstecz")
+        self.nb.add(self.tab_trk, text="Tory i Siatka")
         self.nb.add(self.tab_ai, text="Trudność AI")
         self.nb.add(self.tab_mat, text="Nawierzchnie")
         self.nb.add(self.tab_patch, text="Patche i Limity")
         self.nb.add(self.tab_dec, text="Dekoder Plików")
 
         self._build_physics_tab()
-        self._build_reverse_tab()
+        self._build_tracks_tab()
         self._build_ai_tab()
         self._build_materials_tab()
         self._build_patches_tab()
@@ -271,18 +268,21 @@ class BSRModSuite(tk.Tk):
         self._load_physics_ui()
         self.status_var.set(f"Przywrócono {count} oryginalnych plików fizyki z !Backup_oem.")
 
-    # ---------------- TAB 2: REVERSE TRACKS ----------------
-    def _build_reverse_tab(self):
+    # ---------------- TAB 2: TRACKS + START GRID ----------------
+    def _build_tracks_tab(self):
         ttk.Label(
-            self.tab_rev,
-            text="Odwróć kierunek wyścigu (pola startowe 180°, checkpointy, minimapa i linie jazdy AI):",
-            style="Muted.TLabel"
+            self.tab_trk,
+            text="Kierunek jazdy wybierasz w grze: QUICK RACE / TIME TRIAL → DIRECTION (NORMAL / REVERSE).\n"
+                 "Odwracanie torów robi mod (bamms.dll), więc ta zakładka niczego nie odwraca. Mod ładuje\n"
+                 "Data\\Tracks\\<tor>_meta.fso (NORMAL) albo <tor>_meta_rev.fso (REVERSE) i odwraca kropki minimapy\n"
+                 "w pamięci. Tutaj sprawdzasz, czy oba pliki mają 32 pola startowe, i edytujesz siatkę startową.",
+            style="Muted.TLabel", justify="left"
         ).pack(anchor="w", padx=14, pady=(14, 8))
 
-        grid_frame = ttk.Frame(self.tab_rev, style="Card.TFrame")
+        grid_frame = ttk.Frame(self.tab_trk, style="Card.TFrame")
         grid_frame.pack(fill="both", expand=True, padx=14, pady=4)
 
-        self._rev_track_keys = [
+        self._trk_keys = [
             ("real80",     "Real80"),
             ("baanbreker", "BaanBrekers"),
             ("de_sluis",   "De Sluis"),
@@ -292,112 +292,94 @@ class BSRModSuite(tk.Tk):
             ("velodrome",  "Velocity (Velodrome)"),
             ("Zwolle",     "Zwolle"),
         ]
-        self._rev_status_lbls: dict[str, ttk.Label] = {}
+        self._trk_lbls: dict[str, tuple[ttk.Label, ttk.Label]] = {}
 
-        for row, (key, label) in enumerate(self._rev_track_keys):
+        for col, head in enumerate(("Tor", "NORMAL (_meta.fso)", "REVERSE (_meta_rev.fso)")):
+            ttk.Label(grid_frame, text=head, font=("Segoe UI", 9, "bold"), foreground=ACCENT).grid(
+                row=0, column=col, sticky="w", padx=6, pady=(0, 6)
+            )
+
+        for row, (key, label) in enumerate(self._trk_keys, start=1):
             ttk.Label(grid_frame, text=label, width=20, font=("Segoe UI", 10, "bold")).grid(
                 row=row, column=0, sticky="w", pady=5
             )
-            st_lbl = ttk.Label(grid_frame, text="Normalny (24)", width=22, anchor="center")
-            st_lbl.grid(row=row, column=1, padx=6)
-            self._rev_status_lbls[key] = st_lbl
-
+            n_lbl = ttk.Label(grid_frame, text="", width=26, anchor="w")
+            n_lbl.grid(row=row, column=1, padx=6, sticky="w")
+            r_lbl = ttk.Label(grid_frame, text="", width=30, anchor="w")
+            r_lbl.grid(row=row, column=2, padx=6, sticky="w")
+            self._trk_lbls[key] = (n_lbl, r_lbl)
             tk.Button(
-                grid_frame, text="Odwróć (32 pola)", bg=ACCENT, fg="white", relief="flat",
-                padx=10, pady=3, command=lambda k=key: self._set_track_mode(k, "reverse32")
-            ).grid(row=row, column=2, padx=3)
-
-            tk.Button(
-                grid_frame, text="Normalny (32 pola)", bg="#2d7d5e", fg="white", relief="flat",
-                padx=10, pady=3, command=lambda k=key: self._set_track_mode(k, "normal32")
+                grid_frame, text="Edytuj siatkę", bg="#8e44ad", fg="white", relief="flat",
+                padx=10, pady=3, command=lambda k=key: self._open_grid_editor(k)
             ).grid(row=row, column=3, padx=3)
 
-            tk.Button(
-                grid_frame, text="OEM (24)", bg="#3d4254", fg="white", relief="flat",
-                padx=8, pady=3, command=lambda k=key: self._set_track_mode(k, "oem")
-            ).grid(row=row, column=4, padx=3)
-
-        btns = ttk.Frame(self.tab_rev, style="Card.TFrame")
-        btns.pack(fill="x", padx=14, pady=(12, 12))
+        btns = ttk.Frame(self.tab_trk, style="Card.TFrame")
+        btns.pack(fill="x", padx=14, pady=(12, 6))
         tk.Button(
-            btns, text="Odwróć WSZYSTKIE (32 pola)", bg=ACCENT, fg="white", relief="flat",
-            font=("Segoe UI", 9, "bold"), pady=8, command=lambda: self._set_all_mode("reverse32")
-        ).pack(side="left", fill="x", expand=True, padx=(0, 4))
-        tk.Button(
-            btns, text="Normalne WSZYSTKIE (32 pola)", bg=GREEN, fg="white", relief="flat",
-            font=("Segoe UI", 9, "bold"), pady=8, command=lambda: self._set_all_mode("normal32")
-        ).pack(side="left", fill="x", expand=True, padx=4)
-        tk.Button(
-            btns, text="Przywróć OEM (24 pola)", bg=RED, fg="white", relief="flat",
-            font=("Segoe UI", 9, "bold"), pady=8, command=lambda: self._set_all_mode("oem")
-        ).pack(side="right", fill="x", expand=True, padx=(4, 0))
-
-        extra_rev = ttk.Frame(self.tab_rev, style="Card.TFrame")
-        extra_rev.pack(fill="x", padx=14, pady=(0, 12))
-        tk.Button(
-            extra_rev, text="Zbuduj paczkę do menu gry (16 plików Normal + Reverse)",
-            bg="#1f7a8c", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
-            command=self._build_permanent_tracks_ui
+            btns, text="Edytor 2D siatki startowej (32 pola)",
+            bg="#8e44ad", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
+            command=lambda: self._open_grid_editor("real80")
         ).pack(side="left", fill="x", expand=True, padx=(0, 6))
         tk.Button(
-            extra_rev, text="Edytor 2D Pól Startowych (Auto-Siatka F1)",
-            bg="#8e44ad", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
-            command=lambda: TrackEditorWindow(self, self.game_root, "real80")
+            btns, text="Odtwórz komplet torów z OEM (16 plików)",
+            bg="#1f7a8c", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
+            command=self._build_permanent_tracks_ui
         ).pack(side="right", fill="x", expand=True, padx=(6, 0))
 
-    def _refresh_reverse_ui(self):
-        for key, _label in self._rev_track_keys:
-            rev, n_grid = get_track_meta_info(self.game_root, key)
-            lbl = self._rev_status_lbls[key]
-            if rev:
-                txt = f"WSTECZ ({n_grid} pól)"
-                col = "#78f0a0"
-            elif n_grid >= 32:
-                txt = f"Normalny ({n_grid} pola)"
-                col = "#56c8ff"
-            else:
-                txt = f"Normalny OEM ({n_grid})"
-                col = FG_MUTED
-            lbl.configure(text=txt, foreground=col)
+        ttk.Label(
+            self.tab_trk,
+            text="Edytor zapisuje tylko plik NORMAL (*_meta.fso). Plik REVERSE powstaje z oryginału OEM, a\n"
+                 "'Odtwórz komplet' nadpisuje oba pliki (ręczne zmiany siatki z edytora przepadną).",
+            style="Muted.TLabel", justify="left"
+        ).pack(anchor="w", padx=14, pady=(0, 12))
 
-    def _set_track_mode(self, key: str, mode: str):
-        src = self.game_root / "!Backup_oem" / "Data" / "Tracks" / f"{key}_meta.fso"
-        dst = self.game_root / "Data" / "Tracks" / f"{key}_meta.fso"
-        try:
-            if mode == "reverse32":
-                res = reverse_track_meta(src, dst)
-                self.status_var.set(
-                    f"Odwrócono tor {key} ({res['gridpos']} pól za CP1, {res['checkpoints']} bramek, {res['ai_lines']} linii AI)!"
-                )
-            elif mode == "normal32":
-                total = prepare_normal_track_32(self.game_root, key)
-                self.status_var.set(f"Ustawiono normalny tor {key} z {total} polami startowymi F1 za CP1!")
-            else:
-                restore_track_meta(self.game_root, key)
-                self.status_var.set(f"Przywrócono oryginalny plik OEM {key}_meta.fso (24 pola).")
-            self._refresh_reverse_ui()
-        except Exception as e:
-            messagebox.showerror("Błąd", str(e))
+        # Refresh the status whenever the user comes back to this tab (e.g. after using the editor).
+        self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+    def _on_tab_changed(self, _event=None):
+        if self.nb.select() == str(self.tab_trk):
+            self._refresh_tracks_ui()
+
+    @staticmethod
+    def _grid_status(n_grid: int) -> tuple[str, str]:
+        if n_grid <= 0:
+            return "brak pliku", "#ff7a7a"
+        if n_grid < 32:
+            return f"za mało pól ({n_grid}, OEM)", "#e0a030"
+        return f"OK ({n_grid} pola)", "#78f0a0"
+
+    def _refresh_tracks_ui(self):
+        for key, _label in self._trk_keys:
+            info = get_track_pair_info(self.game_root, key)
+            n_lbl, r_lbl = self._trk_lbls[key]
+            n_txt, n_col = self._grid_status(int(info["normal_grid"]))
+            r_txt, r_col = self._grid_status(int(info["rev_grid"]))
+            if int(info["rev_grid"]) > 0 and not info["rev_flipped"]:
+                r_txt, r_col = f"{r_txt}, kierunek NIE odwrócony", "#e0a030"
+            n_lbl.configure(text=n_txt, foreground=n_col)
+            r_lbl.configure(text=r_txt, foreground=r_col)
+
+    def _open_grid_editor(self, key: str):
+        win = TrackEditorWindow(self, self.game_root, key)
+        win.bind("<Destroy>", lambda e, w=win: self._refresh_tracks_ui() if e.widget is w else None)
 
     def _build_permanent_tracks_ui(self):
+        if not messagebox.askyesno(
+            "Odtworzyć komplet torów?",
+            "Zostanie nadpisanych 16 plików w Data\\Tracks (8 × NORMAL + 8 × REVERSE, po 32 pola) "
+            "na podstawie oryginału z !Backup_oem.\n\nRęczne zmiany siatki z edytora przepadną. Kontynuować?"
+        ):
+            return
         try:
             res = build_permanent_reverse_tracks(self.game_root)
-            self._refresh_reverse_ui()
+            self._refresh_tracks_ui()
             self.status_var.set(
-                f"Gotowe! Zbudowano {len(res)} par torów (16 plików Normal+Reverse 32 pola) dla menu DIRECTION w grze!"
+                f"Gotowe! Odtworzono {len(res)} par torów (16 plików NORMAL + REVERSE po 32 pola) dla opcji DIRECTION w grze."
             )
+        except PermissionError:
+            messagebox.showerror("Plik zablokowany", "Najpierw zamknij grę Big Scale Racing.exe!")
         except Exception as e:
             messagebox.showerror("Błąd", str(e))
-
-    def _set_all_mode(self, mode: str):
-        for key, _ in self._rev_track_keys:
-            self._set_track_mode(key, mode)
-        msg_map = {
-            "reverse32": "Wszystkie 8 torów ustawione WSTECZ z 32 polami startowymi!",
-            "normal32": "Wszystkie 8 torów ustawione NORMALNIE z 32 polami startowymi!",
-            "oem": "Wszystkie 8 torów przywrócone do oryginału OEM (24 pola).",
-        }
-        self.status_var.set(msg_map.get(mode, "Gotowe."))
 
     # ---------------- TAB 3: MATERIALS (Materials.bin) ----------------
     def _build_materials_tab(self):
@@ -558,8 +540,10 @@ class BSRModSuite(tk.Tk):
 
         ttk.Label(
             grp1,
-            text="Odblokowuje limit do 30 AI (31 aut na torze + Player2 = pełne 32 sloty silnika!) i instaluje HUD 32 aut.",
-            style="Muted.TLabel"
+            text="Odblokowuje limit do 30 AI (31 aut na torze + Player2 = pełne 32 sloty silnika!) i instaluje HUD 32 aut.\n"
+                 "Uwaga: w RACE TYPE = CUP RACE gra bierze przeciwników tylko z klasy gracza (24 kierowców w puli, czyli max 25 aut).\n"
+                 "Pełne 31 aut daje RACE TYPE = OPEN RACE.",
+            style="Muted.TLabel", justify="left"
         ).pack(anchor="w", padx=10, pady=(0, 8))
 
         self.mins_var = tk.IntVar(value=20)

@@ -279,6 +279,49 @@ def is_track_reversed(game_root: Path, track: str) -> bool:
     return rev
 
 
+def _cp1_vector(data: bytes) -> tuple[float, float] | None:
+    """XY vector (p3 - p0) of Checkpoint01 in a meta .fso, or None when the node is missing."""
+    nodes, meshes = _parse_meta_fso(data)
+    cp1 = next(((vs, nv) for (_, n), (vs, nv) in zip(nodes, meshes) if n.lower().endswith("checkpoint01")), None)
+    if not cp1 or cp1[1] < 4:
+        return None
+    p0 = struct.unpack_from("<3f", data, cp1[0])
+    p3 = struct.unpack_from("<3f", data, cp1[0] + 3 * 12)
+    return p3[0] - p0[0], p3[1] - p0[1]
+
+
+def get_track_pair_info(game_root: Path, track: str) -> dict[str, int | bool]:
+    """Status of the permanent files the in-game DIRECTION option loads (read-only).
+
+    Returns {"normal_grid": n, "rev_grid": n, "rev_flipped": bool}. A grid count of 0 means the file is
+    missing or unreadable; `rev_flipped` is True when the Checkpoint01 direction of `<track>_meta_rev.fso`
+    is opposite to the OEM (or, without a backup, the normal) file.
+    """
+    tracks_dir = game_root / "Data" / "Tracks"
+    normal = tracks_dir / f"{track}_meta.fso"
+    rev = tracks_dir / f"{track}_meta_rev.fso"
+    info: dict[str, int | bool] = {"normal_grid": 0, "rev_grid": 0, "rev_flipped": False}
+    blobs: dict[str, bytes] = {}
+    for key, path in (("normal", normal), ("rev", rev)):
+        if not path.exists():
+            continue
+        try:
+            data = path.read_bytes()
+            nodes, _meshes = _parse_meta_fso(data)
+        except Exception:
+            continue
+        blobs[key] = data
+        info[f"{key}_grid"] = sum(1 for _, n in nodes if "gridpos" in n.lower())
+    if "rev" in blobs:
+        oem = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}_meta.fso"
+        ref = oem.read_bytes() if oem.exists() else blobs.get("normal")
+        if ref is not None:
+            v_ref, v_rev = _cp1_vector(ref), _cp1_vector(blobs["rev"])
+            if v_ref and v_rev:
+                info["rev_flipped"] = (v_ref[0] * v_rev[0] + v_ref[1] * v_rev[1]) < 0.0
+    return info
+
+
 def prepare_normal_track_32(game_root: Path, track: str) -> int:
     """Restore normal track (.fso + .bin minimap dots) from !Backup_oem AND expand + align 32 grid slots."""
     src = game_root / "!Backup_oem" / "Data" / "Tracks" / f"{track}_meta.fso"
