@@ -333,6 +333,57 @@ static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2
 static IN_GAME_START_POS: AtomicI32 = AtomicI32::new(0);     // 0=BACK(OEM), 1=MIDDLE, 2=FRONT(POLE), 3=RANDOM
 static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 1=GHOST(NO COLL), 2=ELIMINATOR
 
+// Lab overrides for A/B pace experiments (bsr_mod.ini keys `ai_torque_pct_<0..4>` / `ai_grip_pct_<0..4>`,
+// percent of baseline; 0 = use the built-in table in `ai_phys_mul`).
+static AI_TORQUE_PCT: [AtomicI32; 5] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
+static AI_GRIP_PCT: [AtomicI32; 5] = [
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+    AtomicI32::new(0),
+];
+
+// Lab override: bsr_mod.ini `ai_preset_src_<slot>=<0..4>` makes menu slot `<slot>` load the class_AI preset of tier
+// `<0..4>` (-1 = default: the slot's own preset). Lets one game session test physics multipliers on a fixed preset.
+static AI_PRESET_SRC: [AtomicI32; 5] = [
+    AtomicI32::new(-1),
+    AtomicI32::new(-1),
+    AtomicI32::new(-1),
+    AtomicI32::new(-1),
+    AtomicI32::new(-1),
+];
+
+/// Index (0..4) of the preset directory used for a menu slot, honouring `ai_preset_src_<slot>`.
+fn ai_preset_index(slot: usize) -> usize {
+    let s = slot.min(4);
+    let src = AI_PRESET_SRC[s].load(Ordering::Relaxed);
+    if (0..=4).contains(&src) { src as usize } else { s }
+}
+
+/// (torque_mul, grip_mul) applied to AI cars for a difficulty tier (0=EASY .. 4=NIGHTMARE).
+/// Built-in table: Easy 0.78/0.88, OEM 1.00/1.00, Hard 1.06/1.05, Expert 1.13/1.10, Nightmare 1.22/1.18.
+/// Ini overrides (percent, > 0) win over the table.
+fn ai_phys_mul(tier: usize) -> (f64, f64) {
+    let t = tier.min(4);
+    let (mut torque, mut grip) = [(0.78, 0.88), (1.00, 1.00), (1.06, 1.05), (1.13, 1.10), (1.22, 1.18)][t];
+    let tp = AI_TORQUE_PCT[t].load(Ordering::Relaxed);
+    let gp = AI_GRIP_PCT[t].load(Ordering::Relaxed);
+    if tp > 0 {
+        torque = tp as f64 / 100.0;
+    }
+    if gp > 0 {
+        grip = gp as f64 / 100.0;
+    }
+    (torque, grip)
+}
+
 // Options -> Display settings
 static IN_GAME_UI_SCALE_IDX: AtomicI32 = AtomicI32::new(2);  // 0=100%, 1=125%, 2=150%, 3=175%, 4=200%
 static IN_GAME_UI_FILTER: AtomicI32 = AtomicI32::new(0);     // 0=SHARP(POINT), 1=SMOOTH(LINEAR)
@@ -407,6 +458,19 @@ struct LapTelemetry {
     cars: HashMap<usize, (u32, f32, u32, f32)>,
 }
 static LAP_TELEM: OnceLock<Mutex<LapTelemetry>> = OnceLock::new();
+// model_data pointers of AI cars whose physics multipliers were already logged ("[AI Phys]" lines).
+static AI_PHYS_LOGGED: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+// (model_id, model_data) pairs already logged by `log_call_model_once` ("[CallModel]" lines, max 64 per race).
+static CALLMODEL_SEEN: OnceLock<Mutex<HashSet<(usize, usize)>>> = OnceLock::new();
+
+// AI cars use the simplified "mid" physics model (model_id = 1, `bamms_<class>_mid.bin`, 1963 doubles); the player uses
+// the "high" model (model_id = 2).  In every mid file the engine pair (max torque, max RPM) sits at fixed indices
+// 726/727 (verified on all 104 track x class files, EXPERIMENTS\mid_pair_scan.py).
+const MID_IDX_TORQUE: usize = 726;
+const MID_IDX_RPM: usize = 727;
+// model_data pointer -> (baseline torque, last value written by us). Not cleared: a block that was re-initialised from
+// the file shows a value different from `written`, which triggers a fresh baseline (so the multiplier never compounds).
+static MID_TORQUE_STATE: OnceLock<Mutex<HashMap<usize, (f64, f64)>>> = OnceLock::new();
 
 // Static null-terminated C strings for native in-game menu spinners
 static LBL_DIRECTION: &[u8] = b"DIRECTION\0";
@@ -475,7 +539,21 @@ fn ensure_ini_loaded() {
                         "race_mod" => IN_GAME_RACE_MOD.store(val.clamp(0, 2), Ordering::Relaxed),
                         "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
                         "ui_filter" => IN_GAME_UI_FILTER.store(val.clamp(0, 1), Ordering::Relaxed),
-                        _ => {}
+                        _ => {
+                            if let Some(i) = key.strip_prefix("ai_torque_pct_").and_then(|s| s.parse::<usize>().ok()) {
+                                if i < 5 {
+                                    AI_TORQUE_PCT[i].store(val.clamp(0, 400), Ordering::Relaxed);
+                                }
+                            } else if let Some(i) = key.strip_prefix("ai_grip_pct_").and_then(|s| s.parse::<usize>().ok()) {
+                                if i < 5 {
+                                    AI_GRIP_PCT[i].store(val.clamp(0, 400), Ordering::Relaxed);
+                                }
+                            } else if let Some(i) = key.strip_prefix("ai_preset_src_").and_then(|s| s.parse::<usize>().ok()) {
+                                if i < 5 {
+                                    AI_PRESET_SRC[i].store(val.clamp(-1, 4), Ordering::Relaxed);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -490,10 +568,25 @@ fn save_mod_ini() {
     let rm = IN_GAME_RACE_MOD.load(Ordering::Relaxed).clamp(0, 2);
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
     let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed).clamp(0, 1);
-    let body = format!(
+    let mut body = format!(
         "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nui_scale={}\nui_filter={}\n",
         rev, ai, sp, rm, sc, uf
     );
+    // Keep lab overrides when the menu rewrites the ini (otherwise they would be lost on the first spinner change).
+    for i in 0..5 {
+        let tp = AI_TORQUE_PCT[i].load(Ordering::Relaxed);
+        if tp > 0 {
+            body.push_str(&format!("ai_torque_pct_{}={}\n", i, tp));
+        }
+        let gp = AI_GRIP_PCT[i].load(Ordering::Relaxed);
+        if gp > 0 {
+            body.push_str(&format!("ai_grip_pct_{}={}\n", i, gp));
+        }
+        let ps = AI_PRESET_SRC[i].load(Ordering::Relaxed);
+        if (0..=4).contains(&ps) {
+            body.push_str(&format!("ai_preset_src_{}={}\n", i, ps));
+        }
+    }
     let _ = std::fs::write("bsr_mod.ini", body);
 }
 
@@ -631,8 +724,8 @@ unsafe extern "system" fn hook_create_file_a(
             else if low.contains("class_ai_") && low.ends_with(".bin") && !low.contains("ai_presets") {
                 ensure_ini_loaded();
                 sync_menu_spinner_values();
-                let tier_idx = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
-                let tier_dir = AI_TIER_DIRS[tier_idx];
+                let slot_idx = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
+                let tier_dir = AI_TIER_DIRS[ai_preset_index(slot_idx)];
                 if let Some(fname) = path_str.rsplit(['\\', '/']).next() {
                     let ai_path = format!("Data\\AI_Presets\\{}\\{}", tier_dir, fname);
                     if let Ok(c_ai) = CString::new(ai_path.as_str()) {
@@ -1390,13 +1483,18 @@ unsafe fn tick_lap_telemetry(race: usize) {
     if st.race != race || elapsed + 1.0 < st.last_elapsed {
         st.race = race;
         st.cars.clear();
+        let slot = tier.clamp(0, 4) as usize;
+        let (tq, gr) = ai_phys_mul(slot);
         lines.push(format!(
-            "[Lap] --- session race=0x{:08X} tier={} dir={} mod={} cars={} ---",
+            "[Lap] --- session race=0x{:08X} tier={} dir={} mod={} cars={} tq={:.2} gr={:.2} preset={} ---",
             race,
             tier,
             IN_GAME_REVERSE.load(Ordering::Relaxed),
             IN_GAME_RACE_MOD.load(Ordering::Relaxed),
-            count
+            count,
+            tq,
+            gr,
+            ai_preset_index(slot)
         ));
     }
     st.last_elapsed = elapsed;
@@ -2904,14 +3002,15 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
     if !is_player {
         // 3. Real physical AI Skill boost (distinguishes AI cars from Player1!)
         let tier = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
-        // (torque_mul, grip_mul): Easy 0.78x/0.88x .. OEM 1.00x/1.00x .. Nightmare 1.22x/1.18x
-        let (ai_torque, ai_grip) = [
-            (0.78, 0.88),
-            (1.00, 1.00),
-            (1.06, 1.05),
-            (1.13, 1.10),
-            (1.22, 1.18),
-        ][tier];
+        let (ai_torque, ai_grip) = ai_phys_mul(tier);
+
+        // One diagnostic line per AI physics block and race (the set is cleared in bamms_InitializeData):
+        // proves the multipliers are written into the model data, by reading the values back after the write.
+        let first_seen = AI_PHYS_LOGGED
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .map(|mut s| s.insert(model_data_ptr))
+            .unwrap_or(false);
 
         let tc = base.tc_mx * ai_torque;
         *data.add(IDX_ENG_TC_MX) = tc;
@@ -2938,6 +3037,19 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
         *data.add(IDX_MUN_2400) = base.mun2300 * ai_grip;
         *data.add(IDX_MURD_2300) = ai_grip;
         *data.add(IDX_MURD_2400) = ai_grip;
+        if first_seen {
+            log_debug(&format!(
+                "[AI Phys] model=0x{:08X} slot={} base torque={:.3} grip={:.3} | applied x{:.2}/x{:.2} | readback torque={:.3} grip={:.3}",
+                model_data_ptr,
+                tier,
+                base.tc_mx,
+                base.mul900,
+                ai_torque,
+                ai_grip,
+                *data.add(IDX_ENG_TC_MX),
+                *data.add(IDX_MUL900)
+            ));
+        }
         return;
     }
 
@@ -3014,7 +3126,81 @@ pub unsafe extern "C" fn bamms_InitializeData(a1: usize, a2: usize, a3: usize, a
             guard.clear();
         }
     }
+    if let Some(m) = AI_PHYS_LOGGED.get() {
+        if let Ok(mut guard) = m.lock() {
+            guard.clear();
+        }
+    }
+    if let Some(m) = CALLMODEL_SEEN.get() {
+        if let Ok(mut guard) = m.lock() {
+            guard.clear();
+        }
+    }
     (orig().init_data)(a1, a2, a3, a4)
+}
+
+/// Scale the engine torque of an AI car's MID physics block by the multiplier of the current `AI SKILL` slot
+/// (`ai_phys_mul(slot).0`, overridable with `ai_torque_pct_<slot>` in bsr_mod.ini).  Sanity-checks the block first
+/// (torque 0.05..3.0 and RPM 3000..30000 at the known indices) so a different layout is never touched.
+unsafe fn apply_ai_mid_mods(model_data: usize) {
+    if model_data < 0x10000 || IsBadReadPtr(model_data as *const c_void, (MID_IDX_RPM + 1) * 8) != 0 {
+        return;
+    }
+    let data = model_data as *mut f64;
+    let cur = *data.add(MID_IDX_TORQUE);
+    let rpm = *data.add(MID_IDX_RPM);
+    let slot = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
+    let (torque_mul, _) = ai_phys_mul(slot);
+
+    let state = MID_TORQUE_STATE.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = state.lock() else { return };
+    let base = match map.get(&model_data) {
+        Some(&(b, written)) if cur == written => b,
+        _ => {
+            if !(cur > 0.05 && cur < 3.0 && rpm > 3000.0 && rpm < 30000.0) {
+                return;
+            }
+            log_debug(&format!(
+                "[AI Mid] data=0x{:08X} slot={} baseline torque={:.4} rpm={:.0} -> x{:.2} = {:.4}",
+                model_data, slot, cur, rpm, torque_mul, cur * torque_mul
+            ));
+            cur
+        }
+    };
+    let new_val = base * torque_mul;
+    *data.add(MID_IDX_TORQUE) = new_val;
+    map.insert(model_data, (base, new_val));
+}
+
+/// Diagnostic: one "[CallModel]" line per distinct (model_id, model_data) pair and race. Shows which physics models the
+/// engine really runs for AI cars (the AI branch of `apply_live_mods` seems to never see them) and what sits at the
+/// "gravity" index of that block (a real high model has ~9.8 there).
+unsafe fn log_call_model_once(model_id: usize, model_data: usize) {
+    if model_data < 0x10000 {
+        return;
+    }
+    let first = CALLMODEL_SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .map(|mut s| s.len() < 64 && s.insert((model_id, model_data)))
+        .unwrap_or(false);
+    if !first {
+        return;
+    }
+    let gz = if IsBadReadPtr(model_data as *const c_void, (IDX_CGRAV_Z + 1) * 8) == 0 {
+        *(model_data as *const f64).add(IDX_CGRAV_Z)
+    } else {
+        f64::NAN
+    };
+    log_debug(&format!(
+        "[CallModel] id={} data=0x{:08X} cur_phys=0x{:08X} p1_phys=0x{:08X} value@idx{}={:.4}",
+        model_id,
+        model_data,
+        safe_read_u32(VA_CUR_CAR_PHYSICS).unwrap_or(0),
+        PLAYER1_PHYS.load(Ordering::Relaxed),
+        IDX_CGRAV_Z,
+        gz
+    ));
 }
 
 #[no_mangle]
@@ -3027,9 +3213,12 @@ pub unsafe extern "C" fn bamms_CallModel(
     model_data: usize,
     a7: usize,
 ) -> c_int {
+    log_call_model_once(model_id, model_data);
     if model_id == 2 {
         maybe_log_race_diagnostics();
         apply_live_mods(model_data);
+    } else if model_id == 1 {
+        apply_ai_mid_mods(model_data);
     }
     (orig().call_model)(model_id, a2, a3, a4, a5, model_data, a7)
 }
