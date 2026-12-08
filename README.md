@@ -1,12 +1,102 @@
-# BSR Mod Tools — Big Scale Racing Modding Suite
+# BSR Mod Tools
 
-Open-source modding toolkit and documentation for **Big Scale Racing (v1.11 B)** by BumbleBeast.
+Mod and toolkit for **Big Scale Racing v1.11 B** (BumbleBeast, 4Space engine, Direct3D 7).
 
-## Structure
-- `tools/` — Python **BSR Mod Suite** (GUI tweaker, physics editor, binary decoders, `.exe` & `bamms.dll` patcher)
-- `modmenu/` — *(Upcoming)* Native 32-bit Rust `.dll` for live in-game Mod Menu
-- `docs/` — Reverse-engineered file formats, XOR encryption, `bamms.dll` physics map, and engine offsets
+The project has two parts that work together:
 
-## Quick Start
-1. Make sure you have a clean backup of original game files in `!Backup_oem/` inside the game directory.
-2. Run `tools/run_suite.bat` (or `python tools/bsr_suite.py`).
+| Part | Folder | What it is |
+| :--- | :--- | :--- |
+| **Game mod** | [`modmenu/`](modmenu) | A 32-bit Rust proxy `bamms.dll`. It loads the original physics DLL and hooks the game in memory. It adds new race modes, menu rows, HUD elements and up to 31 cars in every race type. |
+| **BSR Mod Suite** | [`tools/`](tools) | A Python/Tkinter desktop tool: car physics editor, AI difficulty presets, track grid editor, EXE patcher, file decoders. |
+
+Research notes on file formats and engine internals are in [`docs/`](docs).
+
+> This repository contains **only original code and documentation**. No game files (executables, textures, models, sounds, data tables) are included or accepted. You need your own copy of the game.
+
+## What the mod adds
+
+All options appear as extra rows in the game's own menus (**QUICK RACE**, **TIME TRIAL**, **OPTIONS > DISPLAY**).
+
+| Feature | Description |
+| :--- | :--- |
+| **31 cars in every race** | Up to 30 opponents in OPEN RACE and in CUP RACE. The stock game limits CUP RACE to 24 opponents because each class has only 24 drivers. The mod tops up the driver pool in memory (copies of the class drivers with unique names). Game data files are not changed. |
+| **DIRECTION** | `NORMAL` / `REVERSE`. Every track can be driven backwards. Reverse tracks use their own start grid (`*_meta_rev.fso`). |
+| **RACE MODE** | `STANDARD`, `ELIMINATOR`, `SECTORS`, `CLASS`, `TEAMS`. See [docs/race-modes.md](docs/race-modes.md). |
+| **AI SKILL** | Five levels, `EASY` to `NIGHTMARE`, with a measurable change in engine torque of AI cars. |
+| **START POS** | `BACK` / `MIDDLE` / `FRONT` / `RANDOM`. |
+| **GHOST MODE** | Cars do not collide with each other. Works in every race mode. |
+| **UI SCALE / UI FILTER** | 100% to 200% HUD and menu scale, sharp or smooth scaling, for HD displays. |
+| **Live physics menu** | `Insert` opens a trainer-style menu drawn in Direct3D 7 (works in exclusive fullscreen). Numpad keys change torque, RPM, gravity, drivetrain, grip, steering and brakes of your car while you drive. See [modmenu/README.md](modmenu/README.md). |
+| **Minimap** | Native vector arrows and two-digit position badges. |
+| **Crash fixes** | Fixes for crashes with 13+ cars (HUD position table, collision pair buffers) and for AI line lookups on tracks with fewer AI lines. |
+
+The settings are stored in `bsr_mod.ini` in the game folder.
+
+## Requirements
+
+- Big Scale Racing **v1.11 B**, Windows.
+- A **clean backup of the original game files**. The tools read originals from a folder named `!Backup_oem` inside the game directory (the EXE, `bamms.dll` and the `Data` folder with the original structure, for example `!Backup_oem\Data\Tracks\...`). Create it before you change anything.
+- To build the mod: Rust with the `i686-pc-windows-msvc` target.
+- To run the Mod Suite: Python 3.9 or newer with Tkinter (developed on 3.12). No `pip` packages are needed.
+
+## Installation
+
+1. Put this repository **inside the game folder**, so the path is `<game folder>\BSR_ModTools`. The Mod Suite finds the game folder as the parent of the repository folder.
+2. Create the `!Backup_oem` backup described above.
+3. Rename the game's `bamms.dll` to `bamms_orig.dll`.
+4. Build the mod (see below) and copy the resulting `bamms.dll` into the game folder.
+5. Start `tools/run_suite.bat`, open **Patche i Limity** and apply the patches. They raise the opponent limit, fix the HUD table and fix the crashes listed above. The EXE is always patched starting from the original in `!Backup_oem`.
+6. Open the **Tory i Siatka** tab and check that every track shows 32 start positions in both the `NORMAL` and `REVERSE` files. Use *Odtwórz komplet torów z OEM* to rebuild them from the backup.
+7. Start the game and open **QUICK RACE**.
+
+To uninstall, delete the mod `bamms.dll` and rename `bamms_orig.dll` back to `bamms.dll`. Restore patched files from `!Backup_oem`.
+
+## Building the mod
+
+```powershell
+rustup target add i686-pc-windows-msvc
+cargo build --manifest-path modmenu/Cargo.toml --release --target i686-pc-windows-msvc
+```
+
+The result is `modmenu/target/i686-pc-windows-msvc/release/bamms.dll`. The project has no external crates. The release profile uses LTO, so the build takes a minute. Close the game before copying the new DLL, because Windows locks it while the game runs.
+
+The proxy exports the same functions as the original physics library (`modmenu/bamms.def`) and forwards them to `bamms_orig.dll`.
+
+## BSR Mod Suite
+
+Start it with `tools/run_suite.bat` or `python tools/bsr_suite.py`. The suite treats the parent of the repository folder as the game folder (see Installation).
+
+| Tab | Purpose |
+| :--- | :--- |
+| **Fizyka Aut** | Edit car physics (`bamms_*_mid.bin` and `bamms_*_high.bin`): mass, torque, RPM, springs, brakes, aerodynamics. |
+| **Tory i Siatka** | Status of the `NORMAL` and `REVERSE` start grids for all 8 tracks, 2D grid editor (32 positions, both variants), rebuild from the backup. |
+| **Trudność AI** | Generate `class_AI_*.bin` presets for the five difficulty levels. |
+| **Nawierzchnie** | Edit surface physics (`Materials.bin`). |
+| **Patche i Limity** | Patch `Big Scale Racing.exe` and the physics DLL (opponent limit, HUD table, crash fixes, minimap badges). |
+| **Dekoder Plików** | Decode and inspect game formats (`.fsp`, `.fso`, encrypted `.bin`, `.fs3`). |
+
+Each module in `tools/` can also be imported on its own (`bsr_crypto`, `bsr_fsp`, `bsr_physics`, `bsr_ai`, `bsr_reverse`, `bsr_patches`, `bsr_materials`, `bsr_track_editor`).
+
+## Repository layout
+
+```
+modmenu/            Rust proxy DLL (the in-game mod)
+  src/lib.rs        hooks, menu rows, Eliminator, Ghost, driver pool, AI
+  src/sectors.rs    SECTORS mode and shared D3D7 drawing helpers
+  src/classes.rs    CLASS mode
+  src/teams.rs      TEAMS mode
+  src/hudlist.rs    HUD list under the minimap
+tools/              Python Mod Suite and format libraries
+docs/               file formats, engine notes, race modes
+```
+
+## Status
+
+The mod was developed and tested by playing the game. It is a hobby project and is not affiliated with BumbleBeast. Back up your game before use. Online play is not supported.
+
+Known limitations:
+
+- The mod depends on fixed addresses in `Big Scale Racing.exe` v1.11 B. Other versions are not supported.
+- 31 cars is the current maximum. The engine allocates 32 car slots.
+
+See [CHANGELOG.md](CHANGELOG.md) for the release history.
