@@ -5,7 +5,7 @@ AI driver records (13 classes x 24 drivers).
 
 Verified float offsets inside each 260-byte AIParams record:
   +0x4C: throttle_aggression     (OEM ~0.85..0.91)
-  +0x50: braking_distance        (OEM ~4.38..5.19; lower = later braking!)
+  +0x50: braking_distance        (OEM ~4.38..5.19; MEASURED: x0.80 makes the AI 5.8 pts slower, x1.25 makes it 2-3 pts faster)
   +0x5C: stuck_timer_seconds     (OEM ~1.97..2.09s; DO NOT LOWER! Lowering triggers reverse-unstuck on start!)
   +0x64: traffic_stop_gap        (OEM ~1.08..1.12m; if dist <= gap -> FULL STOP at 0x422854!)
   +0x68: traffic_caution_factor  (OEM 0.50; multiplied by rel_vel at 0x4228B0, lower = keeps speed!)
@@ -49,26 +49,33 @@ class AIDifficultyConfig:
     traffic_aggression: float = 0.0   # 0.0 = OEM polite city braking, 1.0 = fearless bumper-to-bumper racing!
 
 
+# Difficulty comes from the AI's driving style only (class_AI parameters). No level gives the AI more engine power
+# than stock. Every lever below was measured on mach / Junior STD (REPORTS/AI_DIFFICULTY_ANALYSIS.md, experiments E1-E4),
+# pace of the fastest AI relative to the player:
+#   OEM 83.9%  |  no throttle caps + no rubber-band +5.0 pts  |  corners x1.15 +2.8 pts  |  braking distance x1.25 +2..3 pts
+#   |  braking distance x0.80 -5.8 pts (a shorter distance makes the AI SLOWER)  |  all three levers together 93.4% (plateau).
 PRESETS: dict[str, tuple[str, AIDifficultyConfig]] = {
     "easy": (
-        "Łatwy (Relaks)",
-        AIDifficultyConfig(throttle_floor=0.58, corner_scale=0.74, brake_dist_mul=1.35, disable_rubberband=False, traffic_aggression=0.0),
+        "Łatwy (wolniejsze AI)",
+        AIDifficultyConfig(throttle_floor=0.55, corner_scale=0.78, brake_dist_mul=1.00, disable_rubberband=False, traffic_aggression=0.0),
     ),
     "normal": (
         "Normalny (Oryginał OEM)",
         AIDifficultyConfig(throttle_floor=0.85, corner_scale=1.00, brake_dist_mul=1.00, disable_rubberband=False, traffic_aggression=0.0),
     ),
+    # traffic_aggression stays 0.0 in every preset: the measured recipe (E3/E4) never used it, and the first build that
+    # did (0.30 / 0.55 / 0.80) ended the game silently a few seconds after the start of a NIGHTMARE race (2026-12-08).
     "hard": (
-        "Trudny (Wyzwanie)",
-        AIDifficultyConfig(throttle_floor=0.96, corner_scale=1.10, brake_dist_mul=0.86, disable_rubberband=True, traffic_aggression=0.55),
+        "Trudny (bez limitów gazu)",
+        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.00, brake_dist_mul=1.00, disable_rubberband=True, traffic_aggression=0.0),
     ),
     "expert": (
-        "Ekspert (PRO AI)",
-        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.18, brake_dist_mul=0.74, disable_rubberband=True, traffic_aggression=0.80),
+        "Ekspert (szybsze zakręty)",
+        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.08, brake_dist_mul=1.00, disable_rubberband=True, traffic_aggression=0.0),
     ),
     "nightmare": (
-        "Koszmar (F1 Alien)",
-        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.28, brake_dist_mul=0.62, disable_rubberband=True, traffic_aggression=0.95),
+        "Koszmar (maks. z jazdy)",
+        AIDifficultyConfig(throttle_floor=1.00, corner_scale=1.15, brake_dist_mul=1.25, disable_rubberband=True, traffic_aggression=0.0),
     ),
 }
 
@@ -99,6 +106,84 @@ def read_ai_summary(game_root: Path) -> dict[str, float]:
     }
 
 
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def _tune_record(raw: bytearray, b: int, cfg: AIDifficultyConfig) -> None:
+    """Rewrite the driving parameters of the 260-byte AI record at offset `b` in place.
+
+    Harder side (`throttle_floor` >= 0.85, `corner_scale` >= 1.0) reproduces the measured recipe exactly: throttle caps
+    and rubber-band off (+0x74/+0x80/+0x84/+0x88 = 1.0, +0x78/+0x7C = +0xA8), corners x (+0xA8 only), braking distance
+    (+0x50). +0x4C and +0xAC stay untouched there (E2/E4: no measurable effect). Easier side scales the throttle limits,
+    +0x4C and the corner speeds down. +0x5C (stuck timer) is never touched.
+    """
+
+    def rd(off: int) -> float:
+        return struct.unpack_from("<f", raw, b + off)[0]
+
+    def wr(off: int, v: float) -> None:
+        struct.pack_into("<f", raw, b + off, float(v))
+
+    agg, brk, sgap, caut = rd(0x4C), rd(0x50), rd(0x64), rd(0x68)
+    thr, c_ah1, c_ah2 = rd(0x74), rd(0x78), rd(0x7C)
+    t_ah1, t_ah2, t_cap = rd(0x80), rd(0x84), rd(0x88)
+    c_nrm, c_mul = rd(0xA8), rd(0xAC)
+
+    scale_t = cfg.throttle_floor / 0.85 if cfg.throttle_floor < 0.85 else 1.0
+    if cfg.throttle_floor < 0.85:
+        new_thr = _clamp(thr * scale_t, 0.45, 1.0)
+        new_cap = _clamp(t_cap * scale_t, 0.45, 1.0)
+        new_agg = _clamp(agg * scale_t, 0.50, 1.0)
+    else:
+        new_thr = min(1.0, max(thr, cfg.throttle_floor))
+        new_cap = min(1.0, max(t_cap, cfg.throttle_floor))
+        new_agg = agg
+
+    # A field is rewritten only when its factor differs from 1.0, so OEM values outside the clamp ranges stay as they are.
+    new_c_nrm = _clamp(c_nrm * cfg.corner_scale, 0.65, 1.60) if cfg.corner_scale != 1.0 else c_nrm
+    if cfg.corner_scale < 1.0:
+        new_c_mul = _clamp(c_mul * (1.0 + (cfg.corner_scale - 1.0) * 0.85), 0.75, 1.65)
+    else:
+        new_c_mul = c_mul
+    new_brk = _clamp(brk * cfg.brake_dist_mul, 1.0, 12.0) if cfg.brake_dist_mul != 1.0 else brk
+
+    if cfg.disable_rubberband:
+        new_c_ah1 = new_c_ah2 = new_c_nrm
+        new_t_ah1 = new_t_ah2 = new_thr
+    else:
+        new_c_ah1 = _clamp(c_ah1 * cfg.corner_scale, 0.40, 1.40)
+        new_c_ah2 = _clamp(c_ah2 * cfg.corner_scale, 0.35, 1.40)
+        new_t_ah1 = _clamp(t_ah1 * scale_t, 0.40, 1.0)
+        new_t_ah2 = _clamp(t_ah2 * scale_t, 0.35, 1.0)
+
+    # Traffic aggression: less polite city-traffic braking in 31-car packs (no measurable pace effect, E4).
+    ta = _clamp(cfg.traffic_aggression, 0.0, 1.0)
+    new_sgap = max(0.18, sgap * (1.0 - 0.82 * ta)) if ta > 0.0 else sgap
+    new_caut = max(0.10, caut * (1.0 - 0.78 * ta)) if ta > 0.0 else caut
+
+    wr(0x4C, new_agg)
+    wr(0x50, new_brk)
+    wr(0x64, new_sgap)
+    wr(0x68, new_caut)
+    wr(0x74, new_thr)
+    wr(0x78, new_c_ah1)
+    wr(0x7C, new_c_ah2)
+    wr(0x80, new_t_ah1)
+    wr(0x84, new_t_ah2)
+    wr(0x88, new_cap)
+    wr(0xA8, new_c_nrm)
+    wr(0xAC, new_c_mul)
+
+
+def tune_class_ai_bytes(encrypted: bytes, cfg: AIDifficultyConfig) -> bytes:
+    """Apply `cfg` to every record of an encrypted class_AI_<track>.bin and return the encrypted result."""
+    raw = bytearray(xor_transform(encrypted))
+    for i in range(len(raw) // RECORD_STRIDE):
+        _tune_record(raw, i * RECORD_STRIDE, cfg)
+    return xor_transform(bytes(raw))
+
+
 def apply_ai_difficulty(game_root: Path, cfg: AIDifficultyConfig) -> int:
     """Apply AIDifficultyConfig across all 8 Data\\class_AI_*.bin files (always sourced from !Backup_oem)."""
     count = 0
@@ -107,74 +192,7 @@ def apply_ai_difficulty(game_root: Path, cfg: AIDifficultyConfig) -> int:
         dst = game_root / "Data" / f"class_AI_{track}.bin"
         if not src.exists():
             continue
-        raw = bytearray(xor_transform(src.read_bytes()))
-        n = len(raw) // RECORD_STRIDE
-
-        for i in range(n):
-            b = i * RECORD_STRIDE
-            agg = struct.unpack_from("<f", raw, b + 0x4C)[0]
-            brk = struct.unpack_from("<f", raw, b + 0x50)[0]
-            sgap = struct.unpack_from("<f", raw, b + 0x64)[0]
-            caut = struct.unpack_from("<f", raw, b + 0x68)[0]
-            thr = struct.unpack_from("<f", raw, b + 0x74)[0]
-            c_ah1 = struct.unpack_from("<f", raw, b + 0x78)[0]
-            c_ah2 = struct.unpack_from("<f", raw, b + 0x7C)[0]
-            t_ah1 = struct.unpack_from("<f", raw, b + 0x80)[0]
-            t_ah2 = struct.unpack_from("<f", raw, b + 0x84)[0]
-            t_cap = struct.unpack_from("<f", raw, b + 0x88)[0]
-            c_nrm = struct.unpack_from("<f", raw, b + 0xA8)[0]
-            c_mul = struct.unpack_from("<f", raw, b + 0xAC)[0]
-
-            # Throttle cap adjustment
-            if cfg.throttle_floor < 0.85:
-                scale_t = cfg.throttle_floor / 0.85
-                new_thr = max(0.45, min(1.0, thr * scale_t))
-                new_cap = max(0.45, min(1.0, t_cap * scale_t))
-                new_agg = max(0.50, min(1.0, agg * scale_t))
-            else:
-                new_thr = min(1.0, max(thr, cfg.throttle_floor))
-                new_cap = min(1.0, max(t_cap, cfg.throttle_floor))
-                new_agg = min(1.0, max(agg, cfg.throttle_floor))
-
-            # Cornering speed & braking
-            new_c_nrm = max(0.65, min(1.50, c_nrm * cfg.corner_scale))
-            new_c_mul = max(0.75, min(1.65, c_mul * (1.0 + (cfg.corner_scale - 1.0) * 0.85)))
-            new_brk = max(2.20, min(8.00, brk * cfg.brake_dist_mul))
-
-            # Rubber-banding (when AI is ahead of player)
-            if cfg.disable_rubberband:
-                new_c_ah1 = new_c_nrm
-                new_c_ah2 = new_c_nrm
-                new_t_ah1 = new_thr
-                new_t_ah2 = new_thr
-            else:
-                new_c_ah1 = max(0.40, min(1.40, c_ah1 * cfg.corner_scale))
-                new_c_ah2 = max(0.35, min(1.40, c_ah2 * cfg.corner_scale))
-                scale_t = cfg.throttle_floor / 0.85 if cfg.throttle_floor < 0.85 else 1.0
-                new_t_ah1 = max(0.40, min(1.0, t_ah1 * scale_t))
-                new_t_ah2 = max(0.35, min(1.0, t_ah2 * scale_t))
-
-            # Traffic aggression: reduce polite city-traffic braking in 31-car packs!
-            # NOTE: NEVER touch +0x5C (stuck_timer_seconds, OEM ~2.09s) — lowering it makes AI
-            # trigger reverse-unstuck mode during the race start countdown!
-            ta = max(0.0, min(1.0, cfg.traffic_aggression))
-            new_sgap = max(0.18, sgap * (1.0 - 0.82 * ta))
-            new_caut = max(0.10, caut * (1.0 - 0.78 * ta))
-
-            struct.pack_into("<f", raw, b + 0x4C, new_agg)
-            struct.pack_into("<f", raw, b + 0x50, new_brk)
-            struct.pack_into("<f", raw, b + 0x64, new_sgap)
-            struct.pack_into("<f", raw, b + 0x68, new_caut)
-            struct.pack_into("<f", raw, b + 0x74, new_thr)
-            struct.pack_into("<f", raw, b + 0x78, new_c_ah1)
-            struct.pack_into("<f", raw, b + 0x7C, new_c_ah2)
-            struct.pack_into("<f", raw, b + 0x80, new_t_ah1)
-            struct.pack_into("<f", raw, b + 0x84, new_t_ah2)
-            struct.pack_into("<f", raw, b + 0x88, new_cap)
-            struct.pack_into("<f", raw, b + 0xA8, new_c_nrm)
-            struct.pack_into("<f", raw, b + 0xAC, new_c_mul)
-
-        dst.write_bytes(xor_transform(bytes(raw)))
+        dst.write_bytes(tune_class_ai_bytes(src.read_bytes(), cfg))
         count += 1
     return count
 
@@ -192,69 +210,8 @@ def generate_all_ai_presets(game_root: Path) -> int:
                 continue
             if key == "normal":
                 shutil.copy2(src, dst)
-                total += 1
-                continue
-            raw = bytearray(xor_transform(src.read_bytes()))
-            n = len(raw) // RECORD_STRIDE
-            for i in range(n):
-                b = i * RECORD_STRIDE
-                agg = struct.unpack_from("<f", raw, b + 0x4C)[0]
-                brk = struct.unpack_from("<f", raw, b + 0x50)[0]
-                sgap = struct.unpack_from("<f", raw, b + 0x64)[0]
-                caut = struct.unpack_from("<f", raw, b + 0x68)[0]
-                thr = struct.unpack_from("<f", raw, b + 0x74)[0]
-                c_ah1 = struct.unpack_from("<f", raw, b + 0x78)[0]
-                c_ah2 = struct.unpack_from("<f", raw, b + 0x7C)[0]
-                t_ah1 = struct.unpack_from("<f", raw, b + 0x80)[0]
-                t_ah2 = struct.unpack_from("<f", raw, b + 0x84)[0]
-                t_cap = struct.unpack_from("<f", raw, b + 0x88)[0]
-                c_nrm = struct.unpack_from("<f", raw, b + 0xA8)[0]
-                c_mul = struct.unpack_from("<f", raw, b + 0xAC)[0]
-
-                if cfg.throttle_floor < 0.85:
-                    scale_t = cfg.throttle_floor / 0.85
-                    new_thr = max(0.45, min(1.0, thr * scale_t))
-                    new_cap = max(0.45, min(1.0, t_cap * scale_t))
-                    new_agg = max(0.50, min(1.0, agg * scale_t))
-                else:
-                    new_thr = min(1.0, max(thr, cfg.throttle_floor))
-                    new_cap = min(1.0, max(t_cap, cfg.throttle_floor))
-                    new_agg = min(1.0, max(agg, cfg.throttle_floor))
-
-                new_c_nrm = max(0.65, min(1.50, c_nrm * cfg.corner_scale))
-                new_c_mul = max(0.75, min(1.65, c_mul * (1.0 + (cfg.corner_scale - 1.0) * 0.85)))
-                new_brk = max(2.20, min(8.00, brk * cfg.brake_dist_mul))
-
-                if cfg.disable_rubberband:
-                    new_c_ah1 = new_c_nrm
-                    new_c_ah2 = new_c_nrm
-                    new_t_ah1 = new_thr
-                    new_t_ah2 = new_thr
-                else:
-                    new_c_ah1 = max(0.40, min(1.40, c_ah1 * cfg.corner_scale))
-                    new_c_ah2 = max(0.35, min(1.40, c_ah2 * cfg.corner_scale))
-                    scale_t = cfg.throttle_floor / 0.85 if cfg.throttle_floor < 0.85 else 1.0
-                    new_t_ah1 = max(0.40, min(1.0, t_ah1 * scale_t))
-                    new_t_ah2 = max(0.35, min(1.0, t_ah2 * scale_t))
-
-                ta = max(0.0, min(1.0, cfg.traffic_aggression))
-                new_sgap = max(0.18, sgap * (1.0 - 0.82 * ta))
-                new_caut = max(0.10, caut * (1.0 - 0.78 * ta))
-
-                struct.pack_into("<f", raw, b + 0x4C, new_agg)
-                struct.pack_into("<f", raw, b + 0x50, new_brk)
-                struct.pack_into("<f", raw, b + 0x64, new_sgap)
-                struct.pack_into("<f", raw, b + 0x68, new_caut)
-                struct.pack_into("<f", raw, b + 0x74, new_thr)
-                struct.pack_into("<f", raw, b + 0x78, new_c_ah1)
-                struct.pack_into("<f", raw, b + 0x7C, new_c_ah2)
-                struct.pack_into("<f", raw, b + 0x80, new_t_ah1)
-                struct.pack_into("<f", raw, b + 0x84, new_t_ah2)
-                struct.pack_into("<f", raw, b + 0x88, new_cap)
-                struct.pack_into("<f", raw, b + 0xA8, new_c_nrm)
-                struct.pack_into("<f", raw, b + 0xAC, new_c_mul)
-
-            dst.write_bytes(xor_transform(bytes(raw)))
+            else:
+                dst.write_bytes(tune_class_ai_bytes(src.read_bytes(), cfg))
             total += 1
     return total
 

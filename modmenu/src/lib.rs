@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod classes;
+mod diag;
 mod hudlist;
 mod livemenu;
 mod sectors;
@@ -274,11 +275,13 @@ fn ai_preset_index(slot: usize) -> usize {
 }
 
 /// (torque_mul, grip_mul) applied to AI cars for a difficulty tier (0=EASY .. 4=NIGHTMARE).
-/// Built-in table: Easy 0.78/0.88, OEM 1.00/1.00, Hard 1.06/1.05, Expert 1.13/1.10, Nightmare 1.22/1.18.
+/// No level gives the AI more power than stock: NORMAL is the unmodified OEM car, and HARD, EXPERT and NIGHTMARE are
+/// harder only through their `class_AI` driving presets. EASY is a handicap (torque x0.78).
+/// The grip column is only used by the unreachable `model_id = 2` AI branch (TD-18); it stays neutral for the same reason.
 /// Ini overrides (percent, > 0) win over the table.
 fn ai_phys_mul(tier: usize) -> (f64, f64) {
     let t = tier.min(4);
-    let (mut torque, mut grip) = [(0.78, 0.88), (1.00, 1.00), (1.06, 1.05), (1.13, 1.10), (1.22, 1.18)][t];
+    let (mut torque, mut grip) = [(0.78, 0.88), (1.00, 1.00), (1.00, 1.00), (1.00, 1.00), (1.00, 1.00)][t];
     let tp = AI_TORQUE_PCT[t].load(Ordering::Relaxed);
     let gp = AI_GRIP_PCT[t].load(Ordering::Relaxed);
     if tp > 0 {
@@ -1763,6 +1766,7 @@ unsafe fn apply_final_standings(standings: &[(usize, u32, f32, u32)]) {
 /// Keeps eliminated cars locked at bottom positions (active+1..total) during the race,
 /// and locks exact final standings once Eliminator finishes so neither RACE RESULTS nor PODIUM ever reshuffles!
 unsafe extern "fastcall" fn hook_cp_update_pos(cp_mgr: usize, _edx: usize, dt: f32) {
+    diag::enter(diag::H_CP_UPDATE);
     let orig: CpUpdatePosFn = std::mem::transmute(VA_CP_UPDATE_POS);
     orig(cp_mgr, 0, dt);
 
@@ -2221,6 +2225,7 @@ static CPEV_LOGGED: AtomicUsize = AtomicUsize::new(0);
 /// crosses gate `value` (type 1), skips a gate (type 2) or at the third call site (type 0).  Logs every event together with
 /// the race clock (`[CpEvent]` lines, capped per race) and forwards it unchanged.  Evidence for sector timing (TD-19).
 unsafe extern "fastcall" fn hook_cp_event(app: usize, _edx: usize, ev: u32, player: usize, val: u32) {
+    diag::enter(diag::H_CP_EVENT);
     let mut t = -1.0f32;
     if let Some(race) = safe_read_u32(0x004E_9804) {
         if race >= 0x10000 {
@@ -2259,6 +2264,7 @@ unsafe fn site_calls(site: usize, target: usize) -> bool {
 }
 
 unsafe extern "fastcall" fn hook_hud_draw(hud: usize, _edx: usize, a1: usize, a2: usize) {
+    diag::enter(diag::H_HUD_DRAW);
     if let Some(race_u32) = safe_read_u32(0x004E_9804) {
         if race_u32 >= 0x10000 {
             tick_lap_telemetry(race_u32 as usize);
@@ -3018,6 +3024,7 @@ unsafe extern "fastcall" fn hook_minimap_draw_sprites(
     xs: *const i32,
     ys: *const i32,
 ) {
+    diag::enter(diag::H_MINIMAP);
     if count > 0 {
         let orig: FontDrawSpritesFn = std::mem::transmute(VA_FONT_DRAW_SPRITES);
         orig(font, 0, renderer, chars, count, xs, ys);
@@ -3158,6 +3165,15 @@ pub unsafe extern "system" fn DllMain(_hinst: *mut c_void, reason: u32, _reserve
     if reason == 1 {
         // DLL_PROCESS_ATTACH: install lightweight memory hooks before WinMain / InitMenus!
         install_early_hooks();
+    } else if reason == 0 {
+        // DLL_PROCESS_DETACH: the process is ending. A silent game exit after a race start shows up in bsr_debug.log as
+        // this line (the game, or its Fortran physics library, called exit); a hard kill leaves no line at all.
+        if _reserved.is_null() {
+            log_debug("[BSR Mod] DLL_PROCESS_DETACH (FreeLibrary)");
+        } else {
+            // Process exit: other threads are already gone, so do not touch the heap here (diag uses none).
+            diag::on_process_exit();
+        }
     }
     1
 }
@@ -3388,6 +3404,7 @@ fn orig() -> &'static OrigFns {
         install_early_hooks();
         ensure_ini_loaded();
         livemenu::start_input_thread();
+        diag::start_watchdog();
         // HD minimap arrows now render natively inside Direct3D 7 (works in Fullscreen AND Windowed!)
         OrigFns {
             set_earth_data: std::mem::transmute(resolve(h, b"bamms_SetEarthDataFunction\0")),
@@ -3757,6 +3774,7 @@ pub unsafe extern "C" fn bamms_CallModel(
     model_data: usize,
     a7: usize,
 ) -> c_int {
+    diag::enter(diag::H_CALL_MODEL);
     log_call_model_once(model_id, model_data);
     if model_id == 2 {
         maybe_log_race_diagnostics();

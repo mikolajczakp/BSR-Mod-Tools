@@ -67,6 +67,11 @@ struct State {
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 
+/// Lock state of this module's `STATE` for the hang watchdog (`diag.rs`).
+pub(crate) fn lock_status() -> &'static str {
+    crate::diag::mutex_status(&STATE)
+}
+
 fn lock() -> &'static Mutex<State> {
     STATE.get_or_init(|| Mutex::new(State::default()))
 }
