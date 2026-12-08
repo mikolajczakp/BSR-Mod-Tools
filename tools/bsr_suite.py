@@ -294,31 +294,35 @@ class BSRModSuite(tk.Tk):
         ]
         self._trk_lbls: dict[str, tuple[ttk.Label, ttk.Label]] = {}
 
-        for col, head in enumerate(("Tor", "NORMAL (_meta.fso)", "REVERSE (_meta_rev.fso)")):
+        for col, head in ((0, "Tor"), (1, "NORMAL (_meta.fso)"), (3, "REVERSE (_meta_rev.fso)")):
             ttk.Label(grid_frame, text=head, font=("Segoe UI", 9, "bold"), foreground=ACCENT).grid(
                 row=0, column=col, sticky="w", padx=6, pady=(0, 6)
             )
 
         for row, (key, label) in enumerate(self._trk_keys, start=1):
-            ttk.Label(grid_frame, text=label, width=20, font=("Segoe UI", 10, "bold")).grid(
+            ttk.Label(grid_frame, text=label, width=18, font=("Segoe UI", 10, "bold")).grid(
                 row=row, column=0, sticky="w", pady=5
             )
-            n_lbl = ttk.Label(grid_frame, text="", width=26, anchor="w")
+            n_lbl = ttk.Label(grid_frame, text="", width=17, anchor="w")
             n_lbl.grid(row=row, column=1, padx=6, sticky="w")
-            r_lbl = ttk.Label(grid_frame, text="", width=30, anchor="w")
-            r_lbl.grid(row=row, column=2, padx=6, sticky="w")
-            self._trk_lbls[key] = (n_lbl, r_lbl)
             tk.Button(
-                grid_frame, text="Edytuj siatkę", bg="#8e44ad", fg="white", relief="flat",
-                padx=10, pady=3, command=lambda k=key: self._open_grid_editor(k)
-            ).grid(row=row, column=3, padx=3)
+                grid_frame, text="Edytuj", bg="#8e44ad", fg="white", relief="flat",
+                padx=8, pady=3, command=lambda k=key: self._open_grid_editor(k, "NORMAL")
+            ).grid(row=row, column=2, padx=(0, 10))
+            r_lbl = ttk.Label(grid_frame, text="", width=26, anchor="w")
+            r_lbl.grid(row=row, column=3, padx=6, sticky="w")
+            tk.Button(
+                grid_frame, text="Edytuj", bg="#8e44ad", fg="white", relief="flat",
+                padx=8, pady=3, command=lambda k=key: self._open_grid_editor(k, "REVERSE")
+            ).grid(row=row, column=4, padx=3)
+            self._trk_lbls[key] = (n_lbl, r_lbl)
 
         btns = ttk.Frame(self.tab_trk, style="Card.TFrame")
         btns.pack(fill="x", padx=14, pady=(12, 6))
         tk.Button(
             btns, text="Edytor 2D siatki startowej (32 pola)",
             bg="#8e44ad", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
-            command=lambda: self._open_grid_editor("real80")
+            command=lambda: self._open_grid_editor("real80", "NORMAL")
         ).pack(side="left", fill="x", expand=True, padx=(0, 6))
         tk.Button(
             btns, text="Odtwórz komplet torów z OEM (16 plików)",
@@ -328,8 +332,8 @@ class BSRModSuite(tk.Tk):
 
         ttk.Label(
             self.tab_trk,
-            text="Edytor zapisuje tylko plik NORMAL (*_meta.fso). Plik REVERSE powstaje z oryginału OEM, a\n"
-                 "'Odtwórz komplet' nadpisuje oba pliki (ręczne zmiany siatki z edytora przepadną).",
+            text="Przycisk 'Edytuj' otwiera edytor siatki na pliku NORMAL albo REVERSE (wariant można zmienić też w edytorze).\n"
+                 "'Odtwórz komplet' nadpisuje oba pliki z oryginału OEM (ręczne zmiany siatki z edytora przepadną).",
             style="Muted.TLabel", justify="left"
         ).pack(anchor="w", padx=14, pady=(0, 12))
 
@@ -355,12 +359,12 @@ class BSRModSuite(tk.Tk):
             n_txt, n_col = self._grid_status(int(info["normal_grid"]))
             r_txt, r_col = self._grid_status(int(info["rev_grid"]))
             if int(info["rev_grid"]) > 0 and not info["rev_flipped"]:
-                r_txt, r_col = f"{r_txt}, kierunek NIE odwrócony", "#e0a030"
+                r_txt, r_col = f"{info['rev_grid']} pola, NIE odwrócony", "#e0a030"
             n_lbl.configure(text=n_txt, foreground=n_col)
             r_lbl.configure(text=r_txt, foreground=r_col)
 
-    def _open_grid_editor(self, key: str):
-        win = TrackEditorWindow(self, self.game_root, key)
+    def _open_grid_editor(self, key: str, variant: str = "NORMAL"):
+        win = TrackEditorWindow(self, self.game_root, key, variant)
         win.bind("<Destroy>", lambda e, w=win: self._refresh_tracks_ui() if e.widget is w else None)
 
     def _build_permanent_tracks_ui(self):

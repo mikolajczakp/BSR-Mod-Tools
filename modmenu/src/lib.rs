@@ -301,6 +301,18 @@ const VA_CALL_HUD_DRAW: usize = 0x0043_D776;
 const VA_QR_ADD_AI_1: usize = 0x0043_9F5F;
 const VA_QR_ADD_AI_2: usize = 0x0043_9FB4;
 const VA_QR_ADD_PLAYER: usize = 0x0043_9FD3;
+// Quick Race opponent selection (thiscall, ret 8): the single `call 0x439B20` site and the function itself.
+const VA_CALL_SELECT_OPP: usize = 0x0043_A6E0;
+const VA_SELECT_OPP: usize = 0x0043_9B20;
+// Driver pool in GameApp: count at +0x2F41C, records (0x104 B) from +0x2F420. The next GameApp field starts at
+// +0x4EFF0 = record 500, so the array holds at most 500 records (the stock file fills 312).
+const POOL_COUNT_OFF: usize = 0x2F41C;
+const POOL_BASE_OFF: usize = 0x2F420;
+const POOL_REC_SIZE: usize = 0x104;
+const POOL_CAPACITY: usize = 500;
+const POOL_COPY_ID_BASE: u32 = 1000; // `rec+4` of a runtime copy (stock ids are 1..312)
+const CAR_NAME_MAX: usize = 15;     // AI car name buffer: car+0x11 .. car+0x20 (15 chars + NUL)
+const POOL_NAME_FIELD: usize = 20;  // driver name: rec+0x08 .. rec+0x1B (rec+0x1C holds a separate number)
 const VA_HUD_ANCHOR_5: usize = 0x0045_7870;
 const VA_HUD_ANCHOR_4: usize = 0x0045_7940;
 const VA_FONT_DRAW_TEXT: usize = 0x0047_A0C0;
@@ -1147,6 +1159,117 @@ unsafe extern "fastcall" fn hook_qr_queue_ai(
         q.push((race, player, mode));
     }
     1
+}
+
+// --- Full grid in CUP RACE: top up the driver pool so the player's class has enough drivers ---
+//
+// In CUP RACE the game only picks opponents of the player's class, and every `class_AI_*.bin` holds 24 drivers per
+// class (one of them disabled in class 2), so a 30-opponent race ended with at most 24 of them. Before the opponent
+// selection (0x439B20) runs, missing drivers are appended to the in-memory pool as copies of the enabled drivers of
+// that class. Copies get a unique name ("Dagger 2") and an id >= POOL_COPY_ID_BASE so they are recognised and
+// dropped again before the next race (the game reloads the pool from the .bin at every race start).
+unsafe fn top_up_driver_pool(app: usize) {
+    let Some(setup) = safe_read_u32(app + 0x2F394) else { return };
+    let setup = setup as usize;
+    let (Some(n_opp), Some(race_type), Some(player_cls)) = (
+        safe_read_u32(setup + 0x110),
+        safe_read_u32(setup + 0x114),
+        safe_read_u32(setup + 0x24),
+    ) else {
+        return;
+    };
+    let base = app + POOL_BASE_OFF;
+    if IsBadReadPtr(base as *const c_void, POOL_CAPACITY * POOL_REC_SIZE) != 0 {
+        return;
+    }
+    let Some(count0) = safe_read_u32(app + POOL_COUNT_OFF) else { return };
+    let mut count = count0 as usize;
+    if count > POOL_CAPACITY {
+        return;
+    }
+    // Drop copies left over from the previous race (they sit at the end of the array).
+    while count > 0 && *((base + (count - 1) * POOL_REC_SIZE + 4) as *const u32) >= POOL_COPY_ID_BASE {
+        count -= 1;
+    }
+    *((app + POOL_COUNT_OFF) as *mut u32) = count as u32;
+
+    // Class used by the selection: custom classes (>= 10) map through [GameApp + class*4 + 0x20] -> [+0x96C].
+    let cls = if player_cls < 10 {
+        player_cls
+    } else {
+        let Some(cobj) = safe_read_u32(app + player_cls as usize * 4 + 0x20) else { return };
+        let Some(mapped) = safe_read_u32(cobj as usize + 0x96C) else { return };
+        mapped
+    };
+    let need = n_opp as usize;
+    if race_type != 0 {
+        // OPEN RACE: classes 0..9 with up to 30 drivers per class already cover 30 opponents.
+        log_debug(&format!(
+            "[BSR Mod] Driver pool: OPEN RACE, opponents={}, pool={} records (no top-up needed)",
+            need, count
+        ));
+        return;
+    }
+    let mut src: Vec<usize> = Vec::new();
+    for i in 0..count {
+        let rec = base + i * POOL_REC_SIZE;
+        if *(rec as *const u8) != 0 && *((rec + 0x20) as *const i32) == cls as i32 {
+            src.push(i);
+        }
+    }
+    let have = src.len();
+    if have == 0 || have >= need {
+        log_debug(&format!(
+            "[BSR Mod] Driver pool: CUP RACE class {}, opponents={}, class drivers={}, pool={} records (no top-up)",
+            cls, need, have, count
+        ));
+        return;
+    }
+    let add = (need - have).min(POOL_CAPACITY - count);
+    for k in 0..add {
+        let s = base + src[k % have] * POOL_REC_SIZE;
+        let d_index = count + k;
+        let d = base + d_index * POOL_REC_SIZE;
+        std::ptr::copy_nonoverlapping(s as *const u8, d as *mut u8, POOL_REC_SIZE);
+        *((d + 4) as *mut u32) = POOL_COPY_ID_BASE + d_index as u32;
+        // Unique name: "<name> <n>" with n = 2, 3, ... (the n-th appearance of that driver), at most 15 chars.
+        let name_ptr = (s + 8) as *const u8;
+        let mut name: Vec<u8> = Vec::with_capacity(POOL_NAME_FIELD);
+        for j in 0..POOL_NAME_FIELD {
+            let b = *name_ptr.add(j);
+            if b == 0 {
+                break;
+            }
+            name.push(b);
+        }
+        let suffix = format!(" {}", k / have + 2);
+        let keep = CAR_NAME_MAX.saturating_sub(suffix.len()).min(name.len());
+        name.truncate(keep);
+        name.extend_from_slice(suffix.as_bytes());
+        let out = (d + 8) as *mut u8;
+        for j in 0..POOL_NAME_FIELD {
+            *out.add(j) = if j < name.len() { name[j] } else { 0 };
+        }
+    }
+    *((app + POOL_COUNT_OFF) as *mut u32) = (count + add) as u32;
+    log_debug(&format!(
+        "[BSR Mod] Driver pool: CUP RACE class {}, opponents={}, class drivers={} -> added {} copies, pool {} -> {} records{}",
+        cls,
+        need,
+        have,
+        add,
+        count,
+        count + add,
+        if add < need - have { " (pool capacity reached)" } else { "" }
+    ));
+}
+
+type SelectOppFn = unsafe extern "fastcall" fn(usize, usize, usize, usize);
+
+unsafe extern "fastcall" fn hook_select_opponents(app: usize, _edx: usize, a1: usize, a2: usize) {
+    top_up_driver_pool(app);
+    let orig: SelectOppFn = std::mem::transmute(VA_SELECT_OPP);
+    orig(app, 0, a1, a2);
 }
 
 unsafe fn resolve_player_phys(player_obj: usize) -> usize {
@@ -2620,6 +2743,9 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_QR_ADD_AI_1, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_AI_2, 0xE8, hook_qr_queue_ai as *const () as usize);
     patch_rel32(VA_QR_ADD_PLAYER, 0xE8, hook_qr_flush_player as *const () as usize);
+    if site_calls(VA_CALL_SELECT_OPP, VA_SELECT_OPP) {
+        patch_rel32(VA_CALL_SELECT_OPP, 0xE8, hook_select_opponents as *const () as usize);
+    }
     patch_rel32(VA_CALL_COLL_CAR_CAR, 0xE8, hook_resolve_car_collision as *const () as usize);
     patch_rel32(VA_CALL_CP_UPDATE_POS, 0xE8, hook_cp_update_pos as *const () as usize);
     patch_rel32(VA_CALL_SETUP_PODIUM, 0xE8, hook_setup_podium as *const () as usize);

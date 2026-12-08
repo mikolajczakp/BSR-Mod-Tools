@@ -1,6 +1,7 @@
-"""BSR 2D Track & Starting Grid Editor v2 (*_meta.fso).
+"""BSR 2D Track & Starting Grid Editor v2 (*_meta.fso and *_meta_rev.fso).
 
-Visual top-down editor for Big Scale Racing track metadata:
+Visual top-down editor for Big Scale Racing track metadata (variant NORMAL = <track>_meta.fso,
+variant REVERSE = <track>_meta_rev.fso, the file the in-game DIRECTION = REVERSE option loads):
   - Draws every grid slot as a real 1:5 RC car hitbox rectangle (0.95m x 0.48m)
     with a forward arrow, highlighting overlapping/colliding cars in RED!
   - Mouse Wheel = Zoom in/out, Right-Click Drag = Pan, Left-Click Drag = Move car.
@@ -15,7 +16,9 @@ import struct
 import tkinter as tk
 from tkinter import messagebox, ttk
 
-from bsr_reverse import _parse_meta_fso, expand_gridpos_to_32, restore_track_meta
+from bsr_reverse import _parse_meta_fso, expand_gridpos_to_32, restore_track_meta, reverse_track_meta
+
+VARIANTS = ("NORMAL", "REVERSE")
 
 BG_DARK = "#181a22"
 BG_CARD = "#232632"
@@ -84,9 +87,10 @@ def _boxes_overlap(a: dict, b: dict) -> bool:
 
 
 class TrackEditorWindow(tk.Toplevel):
-    def __init__(self, master, game_root: Path, initial_track: str = "real80"):
+    def __init__(self, master, game_root: Path, initial_track: str = "real80", initial_variant: str = "NORMAL"):
         super().__init__(master)
         self.game_root = game_root
+        self.variant_var = tk.StringVar(value=initial_variant if initial_variant in VARIANTS else "NORMAL")
         self.title("BSR 2D Track & Grid Editor v2 (Hitbox + 32 pola)")
         self.geometry("1100x740")
         self.configure(bg=BG_DARK)
@@ -119,8 +123,14 @@ class TrackEditorWindow(tk.Toplevel):
             top, textvariable=self.track_var, state="readonly", width=15,
             values=[k for k, _ in TRACK_LIST]
         )
-        cmb.pack(side="left", padx=(6, 10))
+        cmb.pack(side="left", padx=(6, 6))
         cmb.bind("<<ComboboxSelected>>", lambda _e: self.load_track(self.track_var.get()))
+
+        cmb_dir = ttk.Combobox(
+            top, textvariable=self.variant_var, state="readonly", width=9, values=list(VARIANTS)
+        )
+        cmb_dir.pack(side="left", padx=(0, 10))
+        cmb_dir.bind("<<ComboboxSelected>>", lambda _e: self.load_track(self.track_var.get()))
 
         tk.Button(
             top, text="Auto-Siatka za CP1 (32 pola)", bg=ACCENT, fg="white",
@@ -147,7 +157,7 @@ class TrackEditorWindow(tk.Toplevel):
         ).pack(side="left", padx=3)
 
         tk.Button(
-            top, text="Zapisz *_meta.fso", bg=GREEN, fg="white",
+            top, text="Zapisz plik toru", bg=GREEN, fg="white",
             relief="flat", font=("Segoe UI", 9, "bold"), padx=12, pady=5,
             command=self._save_track
         ).pack(side="left", padx=3)
@@ -235,8 +245,15 @@ class TrackEditorWindow(tk.Toplevel):
             self._did_initial_fit = True
             self._fit_view()
 
+    def _meta_name(self, track: str) -> str:
+        suffix = "_meta_rev.fso" if self.variant_var.get() == "REVERSE" else "_meta.fso"
+        return f"{track}{suffix}"
+
+    def _meta_path(self, track: str) -> Path:
+        return self.game_root / "Data" / "Tracks" / self._meta_name(track)
+
     def load_track(self, track: str):
-        p = self.game_root / "Data" / "Tracks" / f"{track}_meta.fso"
+        p = self._meta_path(track)
         if not p.exists():
             messagebox.showerror("Brak pliku", f"Nie znaleziono {p}")
             return
@@ -280,7 +297,7 @@ class TrackEditorWindow(tk.Toplevel):
         self.checkpoints.sort(key=lambda c: c[0])
         self._did_initial_fit = True
         self._fit_view()
-        self.status_var.set(f"Wczytano {track}_meta.fso ({len(self.grids)} pól startowych, {len(self.checkpoints)} bramek).")
+        self.status_var.set(f"Wczytano {p.name} ({len(self.grids)} pól startowych, {len(self.checkpoints)} bramek).")
 
     def _fit_view(self):
         all_pts = []
@@ -447,7 +464,7 @@ class TrackEditorWindow(tk.Toplevel):
     def _ensure_32_slots(self) -> None:
         if len(self.grids) < 32:
             t = self.track_var.get()
-            p = self.game_root / "Data" / "Tracks" / f"{t}_meta.fso"
+            p = self._meta_path(t)
             self._save_track()
             expand_gridpos_to_32(p)
             self.load_track(t)
@@ -547,9 +564,9 @@ class TrackEditorWindow(tk.Toplevel):
 
     def _expand_to_32(self):
         t = self.track_var.get()
-        p = self.game_root / "Data" / "Tracks" / f"{t}_meta.fso"
+        p = self._meta_path(t)
         if len(self.grids) >= 32:
-            messagebox.showinfo("Już ma 32 pola", f"{t}_meta.fso ma już {len(self.grids)} pól startowych!")
+            messagebox.showinfo("Już ma 32 pola", f"{p.name} ma już {len(self.grids)} pól startowych!")
             return
         try:
             # Save current edits first, then expand to 32, then auto-align and reload
@@ -557,7 +574,7 @@ class TrackEditorWindow(tk.Toplevel):
             count = expand_gridpos_to_32(p)
             self.load_track(t)
             self._auto_align_behind_cp1()
-            self.status_var.set(f"Rozszerzono i zapisano {t}_meta.fso ({count} pól startowych za CP1)!")
+            self.status_var.set(f"Rozszerzono i zapisano {p.name} ({count} pól startowych za CP1)!")
         except Exception as e:
             messagebox.showerror("Błąd rozszerzania", str(e))
 
@@ -571,13 +588,22 @@ class TrackEditorWindow(tk.Toplevel):
                 g["mx"] - dx, g["my"] - dy, g["z"],
                 g["mx"] + dx, g["my"] + dy, g["z"],
             )
-        p = self.game_root / "Data" / "Tracks" / f"{self.track_var.get()}_meta.fso"
+        p = self._meta_path(self.track_var.get())
         p.write_bytes(self.buf)
         self.status_var.set(f"Zapisano zmiany ({len(self.grids)} pól) w {p.name}!")
 
     def _restore_track(self):
         t = self.track_var.get()
-        if restore_track_meta(self.game_root, t):
+        if self.variant_var.get() == "REVERSE":
+            # The reversed file is generated from the OEM meta (32 slots); there is no stock *_meta_rev.fso.
+            oem = self.game_root / "!Backup_oem" / "Data" / "Tracks" / f"{t}_meta.fso"
+            if not oem.exists():
+                messagebox.showerror("Brak oryginału", f"Nie znaleziono {oem}")
+                return
+            reverse_track_meta(oem, self._meta_path(t), update_bin=False)
+            self.load_track(t)
+            self.status_var.set(f"Odtworzono {self._meta_name(t)} z oryginału !Backup_oem (odwrócony, 32 pola).")
+        elif restore_track_meta(self.game_root, t):
             self.load_track(t)
             self.status_var.set(f"Przywrócono oryginalny {t}_meta.fso z !Backup_oem.")
 
