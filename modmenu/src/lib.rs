@@ -290,6 +290,9 @@ const VA_CALL_SETUP_PODIUM: usize = 0x0044_0CFC;
 const VA_PLAYER_SET_FINISHED: usize = 0x0042_3B30;
 const VA_APP_SHOW_RACE_RESULTS: usize = 0x0043_E950;
 const VA_APP_TRIGGER_EVENT: usize = 0x0044_0290;
+// The three `call GameApp::TriggerEvent` sites inside CheckpointMgr::UpdatePositions (0x44FF30): gate passed (type 1),
+// gate skipped (type 2) and a third event (type 0). See TECHNICAL_DISCOVERIES.md TD-19.
+const VA_CALLS_CP_EVENT: [usize; 3] = [0x0045_001B, 0x0045_003E, 0x0045_00E9];
 const VA_CUR_CAR_PHYSICS: usize = 0x0051_6178;
 const VA_HUD_DRAW: usize = 0x0045_8980;
 const VA_CALL_HUD_DRAW: usize = 0x0043_D776;
@@ -331,7 +334,15 @@ static ORIG_D3D_50: AtomicUsize = AtomicUsize::new(0);
 static IN_GAME_REVERSE: AtomicI32 = AtomicI32::new(0);       // 0=NORMAL, 1=REVERSE
 static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2=HARD, 3=EXPERT, 4=NIGHTMARE
 static IN_GAME_START_POS: AtomicI32 = AtomicI32::new(0);     // 0=BACK(OEM), 1=MIDDLE, 2=FRONT(POLE), 3=RANDOM
-static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 1=GHOST(NO COLL), 2=ELIMINATOR
+static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 2=ELIMINATOR (1 = legacy GHOST, now a separate toggle; 3.. reserved for new modes)
+static IN_GAME_GHOST: AtomicI32 = AtomicI32::new(0);         // 0=OFF, 1=ON: no car-to-car collisions, works with every RACE MOD
+
+/// RACE MOD spinner index -> `IN_GAME_RACE_MOD` value. Eliminator keeps the value 2 so existing checks and old ini files stay valid.
+const RACE_MOD_VALUES: [i32; 2] = [0, 2];
+
+fn race_mod_spinner_index(mode: i32) -> i32 {
+    RACE_MOD_VALUES.iter().position(|&m| m == mode).unwrap_or(0) as i32
+}
 
 // Lab overrides for A/B pace experiments (bsr_mod.ini keys `ai_torque_pct_<0..4>` / `ai_grip_pct_<0..4>`,
 // percent of baseline; 0 = use the built-in table in `ai_phys_mul`).
@@ -394,6 +405,7 @@ static TT_ITEM_REVERSE: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_AI: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_START_POS: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_RACE_MOD: AtomicUsize = AtomicUsize::new(0);
+static SR_ITEM_GHOST: AtomicUsize = AtomicUsize::new(0);
 static DISP_ITEM_SCALE: AtomicUsize = AtomicUsize::new(0);
 static DISP_ITEM_FILTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -497,11 +509,16 @@ static OPT_SP_3: &[u8] = b"RANDOM\0";
 static mut OPTS_START_POS: [*const c_char; 4] = [ptr::null(); 4];
 
 static LBL_RACE_MOD: &[u8] = b"RACE MOD\0";
-static HLP_RACE_MOD: &[u8] = b"Standard, Ghost (no car collisions), or Eliminator.\0";
+static HLP_RACE_MOD: &[u8] = b"Standard race or Eliminator (last man standing).\0";
 static OPT_RM_0: &[u8] = b"STANDARD\0";
-static OPT_RM_1: &[u8] = b"GHOST (NO COLL)\0";
-static OPT_RM_2: &[u8] = b"ELIMINATOR\0";
-static mut OPTS_RACE_MOD: [*const c_char; 3] = [ptr::null(); 3];
+static OPT_RM_1: &[u8] = b"ELIMINATOR\0";
+static mut OPTS_RACE_MOD: [*const c_char; 2] = [ptr::null(); 2];
+
+static LBL_GHOST: &[u8] = b"GHOST MODE\0";
+static HLP_GHOST: &[u8] = b"Cars pass through each other (works with every race mode).\0";
+static OPT_GH_0: &[u8] = b"OFF\0";
+static OPT_GH_1: &[u8] = b"ON (NO COLL)\0";
+static mut OPTS_GHOST: [*const c_char; 2] = [ptr::null(); 2];
 
 static LBL_UI_SCALE: &[u8] = b"UI SCALE\0";
 static HLP_UI_SCALE: &[u8] = b"Scale HUD and menus for HD displays.\0";
@@ -536,7 +553,16 @@ fn ensure_ini_loaded() {
                         "reverse" => IN_GAME_REVERSE.store(val.clamp(0, 1), Ordering::Relaxed),
                         "ai_difficulty" => IN_GAME_AI_TIER.store(val.clamp(0, 4), Ordering::Relaxed),
                         "start_pos" => IN_GAME_START_POS.store(val.clamp(0, 3), Ordering::Relaxed),
-                        "race_mod" => IN_GAME_RACE_MOD.store(val.clamp(0, 2), Ordering::Relaxed),
+                        "race_mod" => match val {
+                            // Legacy value 1 was GHOST: migrate it to the separate toggle.
+                            1 => {
+                                IN_GAME_RACE_MOD.store(0, Ordering::Relaxed);
+                                IN_GAME_GHOST.store(1, Ordering::Relaxed);
+                            }
+                            2 => IN_GAME_RACE_MOD.store(2, Ordering::Relaxed),
+                            _ => IN_GAME_RACE_MOD.store(0, Ordering::Relaxed),
+                        },
+                        "ghost" => IN_GAME_GHOST.store(val.clamp(0, 1), Ordering::Relaxed),
                         "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
                         "ui_filter" => IN_GAME_UI_FILTER.store(val.clamp(0, 1), Ordering::Relaxed),
                         _ => {
@@ -565,12 +591,13 @@ fn save_mod_ini() {
     let rev = IN_GAME_REVERSE.load(Ordering::Relaxed).clamp(0, 1);
     let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4);
     let sp = IN_GAME_START_POS.load(Ordering::Relaxed).clamp(0, 3);
-    let rm = IN_GAME_RACE_MOD.load(Ordering::Relaxed).clamp(0, 2);
+    let rm = if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 { 2 } else { 0 };
+    let gh = IN_GAME_GHOST.load(Ordering::Relaxed).clamp(0, 1);
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
     let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed).clamp(0, 1);
     let mut body = format!(
-        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nui_scale={}\nui_filter={}\n",
-        rev, ai, sp, rm, sc, uf
+        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nghost={}\nui_scale={}\nui_filter={}\n",
+        rev, ai, sp, rm, gh, sc, uf
     );
     // Keep lab overrides when the menu rewrites the ini (otherwise they would be lost on the first spinner change).
     for i in 0..5 {
@@ -633,9 +660,23 @@ unsafe fn sync_menu_spinner_values() {
     };
     sync_one(&SR_ITEM_AI, &IN_GAME_AI_TIER, 4);
     sync_one(&SR_ITEM_START_POS, &IN_GAME_START_POS, 3);
-    sync_one(&SR_ITEM_RACE_MOD, &IN_GAME_RACE_MOD, 2);
+    sync_one(&SR_ITEM_GHOST, &IN_GAME_GHOST, 1);
     sync_one(&DISP_ITEM_SCALE, &IN_GAME_UI_SCALE_IDX, 4);
     sync_one(&DISP_ITEM_FILTER, &IN_GAME_UI_FILTER, 1);
+
+    // RACE MOD: the spinner stores an INDEX, which RACE_MOD_VALUES maps to the mode value.
+    let rm_item = SR_ITEM_RACE_MOD.load(Ordering::Relaxed);
+    if rm_item != 0 && IsBadReadPtr((rm_item + 0x28) as *const c_void, 4) == 0 {
+        let idx = *((rm_item + 0x28) as *const i32);
+        if idx >= 0 {
+            if let Some(&mode) = RACE_MOD_VALUES.get(idx as usize) {
+                if mode != IN_GAME_RACE_MOD.load(Ordering::Relaxed) {
+                    IN_GAME_RACE_MOD.store(mode, Ordering::Relaxed);
+                    changed = true;
+                }
+            }
+        }
+    }
 
     if changed {
         save_mod_ini();
@@ -755,6 +796,7 @@ unsafe fn add_spinner_row(
 ) -> usize {
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     let get_fn: MenuGetItemFn = std::mem::transmute(VA_MENU_GET_ITEM);
+    let before = *((menu + 0x18) as *const u32);
     add_fn(
         menu,
         0,
@@ -765,7 +807,9 @@ unsafe fn add_spinner_row(
         help.as_ptr() as *const c_char,
     );
     let count = *((menu + 0x18) as *const u32);
-    if count == 0 {
+    if count == 0 || count <= before {
+        // Menu::AddItem refuses new rows once the menu is full (engine limit of 20 items): never touch an existing row.
+        log_debug(&format!("[BSR Mod] Menu full: could not add spinner id={} (items before={} after={})", id, before, count));
         return 0;
     }
     let item = get_fn(menu, 0, count - 1, 0);
@@ -796,8 +840,8 @@ unsafe fn init_static_option_tables() {
     OPTS_RACE_MOD = [
         OPT_RM_0.as_ptr() as *const c_char,
         OPT_RM_1.as_ptr() as *const c_char,
-        OPT_RM_2.as_ptr() as *const c_char,
     ];
+    OPTS_GHOST = [OPT_GH_0.as_ptr() as *const c_char, OPT_GH_1.as_ptr() as *const c_char];
     OPTS_UI_SCALE = [
         OPT_SC_0.as_ptr() as *const c_char,
         OPT_SC_1.as_ptr() as *const c_char,
@@ -870,14 +914,20 @@ unsafe extern "fastcall" fn hook_sr_after_opp(
     init_static_option_tables();
     let ai = IN_GAME_AI_TIER.load(Ordering::Relaxed);
     let sp = IN_GAME_START_POS.load(Ordering::Relaxed);
-    let rm = IN_GAME_RACE_MOD.load(Ordering::Relaxed);
+    let rm = race_mod_spinner_index(IN_GAME_RACE_MOD.load(Ordering::Relaxed));
+    let gh = IN_GAME_GHOST.load(Ordering::Relaxed);
     let it_ai = add_spinner_row(menu, 201, LBL_AI_SKILL, HLP_AI_SKILL, ptr::addr_of!(OPTS_AI_SKILL) as *const *const c_char, 5, ai);
     let it_sp = add_spinner_row(menu, 203, LBL_START_POS, HLP_START_POS, ptr::addr_of!(OPTS_START_POS) as *const *const c_char, 4, sp);
-    let it_rm = add_spinner_row(menu, 206, LBL_RACE_MOD, HLP_RACE_MOD, ptr::addr_of!(OPTS_RACE_MOD) as *const *const c_char, 3, rm);
+    let it_rm = add_spinner_row(menu, 206, LBL_RACE_MOD, HLP_RACE_MOD, ptr::addr_of!(OPTS_RACE_MOD) as *const *const c_char, RACE_MOD_VALUES.len() as i32, rm);
+    let it_gh = add_spinner_row(menu, 207, LBL_GHOST, HLP_GHOST, ptr::addr_of!(OPTS_GHOST) as *const *const c_char, 2, gh);
     SR_ITEM_AI.store(it_ai, Ordering::Relaxed);
     SR_ITEM_START_POS.store(it_sp, Ordering::Relaxed);
     SR_ITEM_RACE_MOD.store(it_rm, Ordering::Relaxed);
-    log_debug("[BSR Mod] Injected QUICK RACE items: DIRECTION, AI SKILL, START POS, RACE MOD");
+    SR_ITEM_GHOST.store(it_gh, Ordering::Relaxed);
+    log_debug(&format!(
+        "[BSR Mod] Injected QUICK RACE items: DIRECTION, AI SKILL, START POS, RACE MOD, GHOST MODE (ghost row {})",
+        if it_gh != 0 { "ok" } else { "MISSING" }
+    ));
 
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     add_fn(menu, 0, id, label, flags, item_type, help)
@@ -1485,8 +1535,9 @@ unsafe fn tick_lap_telemetry(race: usize) {
         st.cars.clear();
         let slot = tier.clamp(0, 4) as usize;
         let (tq, gr) = ai_phys_mul(slot);
+        CPEV_LOGGED.store(0, Ordering::Relaxed);
         lines.push(format!(
-            "[Lap] --- session race=0x{:08X} tier={} dir={} mod={} cars={} tq={:.2} gr={:.2} preset={} ---",
+            "[Lap] --- session race=0x{:08X} tier={} dir={} mod={} cars={} tq={:.2} gr={:.2} preset={} ghost={} ncp={} ---",
             race,
             tier,
             IN_GAME_REVERSE.load(Ordering::Relaxed),
@@ -1494,7 +1545,9 @@ unsafe fn tick_lap_telemetry(race: usize) {
             count,
             tq,
             gr,
-            ai_preset_index(slot)
+            ai_preset_index(slot),
+            IN_GAME_GHOST.load(Ordering::Relaxed),
+            safe_read_u32(cp_mgr + 0x1C).unwrap_or(0)
         ));
     }
     st.last_elapsed = elapsed;
@@ -1541,6 +1594,46 @@ unsafe fn tick_lap_telemetry(race: usize) {
     for l in lines {
         log_debug(&l);
     }
+}
+
+static CPEV_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
+/// `GameApp::TriggerEvent(type, player, value)` (0x440290, `ret 0xC`) as called from CheckpointMgr::UpdatePositions when a car
+/// crosses gate `value` (type 1), skips a gate (type 2) or at the third call site (type 0).  Logs every event together with
+/// the race clock (`[CpEvent]` lines, capped per race) and forwards it unchanged.  Evidence for sector timing (TD-19).
+unsafe extern "fastcall" fn hook_cp_event(app: usize, _edx: usize, ev: u32, player: usize, val: u32) {
+    if CPEV_LOGGED.fetch_add(1, Ordering::Relaxed) < 4000 {
+        let mut t = -1.0f32;
+        if let Some(race) = safe_read_u32(0x004E_9804) {
+            if race >= 0x10000 {
+                if let Some(cp) = safe_read_u32(race as usize + 0x6FC) {
+                    if cp >= 0x10000 {
+                        t = safe_read_f32(cp as usize + 0x04).unwrap_or(-1.0);
+                    }
+                }
+            }
+        }
+        let p1 = PLAYER1_OBJ.load(Ordering::Relaxed);
+        log_debug(&format!(
+            "[CpEvent] t={:.3} type={} player={} p1={} idx={}",
+            t,
+            ev,
+            read_player_name(player),
+            (p1 != 0 && player == p1) as u8,
+            val
+        ));
+    }
+    let orig: AppTriggerEventFn = std::mem::transmute(VA_APP_TRIGGER_EVENT);
+    orig(app, 0, ev, player, val);
+}
+
+/// True when `site` holds `E8 rel32` whose target is exactly `target` (so we only patch the call we expect).
+unsafe fn site_calls(site: usize, target: usize) -> bool {
+    if IsBadReadPtr(site as *const c_void, 5) != 0 || *(site as *const u8) != 0xE8 {
+        return false;
+    }
+    let rel = *((site + 1) as *const i32);
+    (site as isize + 5 + rel as isize) as usize == target
 }
 
 unsafe extern "fastcall" fn hook_hud_draw(hud: usize, _edx: usize, a1: usize, a2: usize) {
@@ -1621,13 +1714,15 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
     entries.insert(target, (race, player, mode));
 
     let label = ["BACK", "MIDDLE", "FRONT", "RANDOM"][sp_mode as usize];
-    let rmod_lbl = ["STANDARD", "GHOST", "ELIMINATOR"][IN_GAME_RACE_MOD.load(Ordering::Relaxed).clamp(0, 2) as usize];
+    let rmod_lbl = if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 { "ELIMINATOR" } else { "STANDARD" };
+    let ghost_lbl = if IN_GAME_GHOST.load(Ordering::Relaxed) != 0 { " + GHOST" } else { "" };
     log_debug(&format!(
-        "[BSR Mod] QuickRace Grid: total={} cars, Player1 placed at P{} ({}), Mode={}",
+        "[BSR Mod] QuickRace Grid: total={} cars, Player1 placed at P{} ({}), Mode={}{}",
         total,
         target + 1,
         label,
-        rmod_lbl
+        rmod_lbl,
+        ghost_lbl
     ));
 
     let add_car: RaceAddCarFn = std::mem::transmute(VA_RACE_ADD_CAR);
@@ -1659,8 +1754,8 @@ unsafe extern "fastcall" fn hook_resolve_car_collision(
     overlaps: usize,
     count: i32,
 ) {
-    if IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 1 {
-        return; // GHOST MODE: pass straight through other cars!
+    if IN_GAME_GHOST.load(Ordering::Relaxed) != 0 {
+        return; // GHOST MODE (any race mode): pass straight through other cars!
     }
     let orig: ResolveCarCollFn = std::mem::transmute(VA_COLL_CAR_CAR);
     orig(this, 0, body, overlaps, count);
@@ -2186,7 +2281,8 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
 
 unsafe fn draw_race_mod_hud_banner(renderer: usize) {
     let rmod = IN_GAME_RACE_MOD.load(Ordering::Relaxed);
-    if rmod == 0 || renderer < 0x10000 {
+    let ghost_on = IN_GAME_GHOST.load(Ordering::Relaxed) != 0;
+    if (rmod != 2 && !ghost_on) || renderer < 0x10000 {
         return;
     }
     let Some(app_u32) = safe_read_u32(0x004E_827C) else { return };
@@ -2197,7 +2293,7 @@ unsafe fn draw_race_mod_hud_banner(renderer: usize) {
     if font_u32 < 0x10000 {
         return;
     }
-    let msg: String = if rmod == 1 {
+    let msg: String = if rmod != 2 {
         "GHOST MODE (NO CAR COLLISIONS)".to_string()
     } else {
         let lock = ELIM_STATE.get_or_init(|| Mutex::new(EliminatorState::default()));
@@ -2209,7 +2305,11 @@ unsafe fn draw_race_mod_hud_banner(renderer: usize) {
         if st.player_out || st.player_won || (elapsed < st.banner_until_sec && !st.last_banner.is_empty()) {
             st.last_banner.clone()
         } else if elapsed < 0.5 {
-            format!("ELIMINATOR: GET READY!  ({} CARS)", st.active_cars)
+            format!(
+                "ELIMINATOR{}: GET READY!  ({} CARS)",
+                if ghost_on { " + GHOST" } else { "" },
+                st.active_cars
+            )
         } else {
             // Countdown is now shown cleanly in the native top-right HUD timer tile!
             return;
@@ -2309,6 +2409,12 @@ unsafe fn install_early_hooks() {
     patch_rel32(VA_CALL_CP_UPDATE_POS, 0xE8, hook_cp_update_pos as *const () as usize);
     patch_rel32(VA_CALL_SETUP_PODIUM, 0xE8, hook_setup_podium as *const () as usize);
     patch_rel32(VA_CALL_HUD_DRAW, 0xE8, hook_hud_draw as *const () as usize);
+    // Checkpoint events (sector timing groundwork): patch each site only if it really is `call 0x440290`.
+    for &site in &VA_CALLS_CP_EVENT {
+        if site_calls(site, VA_APP_TRIGGER_EVENT) {
+            patch_rel32(site, 0xE8, hook_cp_event as *const () as usize);
+        }
+    }
 
     // 3. UI / HUD scaling and D3D7 arrows hooks
     for &site in &VA_CALLS_HUD_ANCHOR_5 {
