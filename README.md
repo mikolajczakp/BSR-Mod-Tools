@@ -36,8 +36,9 @@ The settings are stored in `bsr_mod.ini` in the game folder.
 
 - Big Scale Racing **v1.11 B**, Windows.
 - A **clean backup of the original game files**. The tools read originals from a folder named `!Backup_oem` inside the game directory (the EXE, `bamms.dll` and the `Data` folder with the original structure, for example `!Backup_oem\Data\Tracks\...`). Create it before you change anything.
-- To build the mod: Rust with the `i686-pc-windows-msvc` target.
-- To run the Mod Suite: Python 3.9 or newer with Tkinter (developed on 3.12). No `pip` packages are needed.
+- [Microsoft Visual C++ Redistributable 2015-2022 (x86)](https://aka.ms/vs/17/release/vc_redist.x86.exe). The mod DLL needs `vcruntime140.dll`. The 32-bit version is required, even on 64-bit Windows.
+- To run the Mod Suite: Python 3.9 or newer with Tkinter (developed on 3.12). No `pip` packages are needed. The installer from python.org includes Tkinter.
+- To build the mod yourself: Rust with the `i686-pc-windows-msvc` target.
 
 ## Installation
 
@@ -46,8 +47,11 @@ The settings are stored in `bsr_mod.ini` in the game folder.
 3. Rename the game's `bamms.dll` to `bamms_orig.dll`.
 4. Build the mod (see below) and copy the resulting `bamms.dll` into the game folder.
 5. Start `tools/run_suite.bat`, open **Patche i Limity** and apply the patches. They raise the opponent limit, fix the HUD table and fix the crashes listed above. The EXE is always patched starting from the original in `!Backup_oem`.
-6. Open the **Tory i Siatka** tab and check that every track shows 32 start positions in both the `NORMAL` and `REVERSE` files. Use *Odtwórz komplet torów z OEM* to rebuild them from the backup.
-7. Start the game and open **QUICK RACE**.
+6. Open the **Tory i Siatka** tab and click *Odtwórz komplet torów z OEM*. It builds the 32-position start grids for all tracks, including the `REVERSE` files, from your backup. Every track should then show 32 positions in both columns. Without these files `DIRECTION = REVERSE` has no effect.
+7. Open the **Trudność AI** tab and click *Wygeneruj 5 presetów do menu gry (40 plików)*. It creates `Data\AI_Presets` for the `AI SKILL` row. Without these files `AI SKILL` falls back to the stock AI files.
+8. Start the game and open **QUICK RACE**.
+
+The mod does not ship any game data. The grids and presets in steps 6 and 7 are generated from your own copy of the game.
 
 To uninstall, delete the mod `bamms.dll` and rename `bamms_orig.dll` back to `bamms.dll`. Restore patched files from `!Backup_oem`.
 
