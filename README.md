@@ -1,5 +1,17 @@
 # BSR Mod Tools
 
+**10A.4 · Windows source preview** — [Download ZIP](https://github.com/mikolajczakp/BSR-Mod-Tools/archive/refs/heads/preview-10a4.zip)
+
+**PL** To wersja źródłowa. Rozpakuj jako `BSR_ModTools`. Skrypt `build-preview.cmd` kompiluje i testuje bibliotekę x86. Nie zmienia instalacji gry. Pełny tryb Championship wymaga przygotowanego środowiska 5X2. Instalator dla czystej gry jest jeszcze w przygotowaniu.
+
+**EN** This branch contains the source for the track editor, launcher and expanded championships. Run `build-preview.cmd` on Windows with Rust, the i686 MSVC target, Visual Studio C++ Build Tools and Windows SDK installed. It builds and tests the proxy without installing it. The installation instructions below cover the base mod only.
+
+### Championship preview
+
+In a provisioned 5X2 installation, open **Single-Player → Championship**. Original retains the stock career. Sprint Cup has four dry rounds of two minutes. World Championship has eight rounds with optional two-minute qualifying and four-minute races. Each series has 12 drivers. Select **New Season** or **Continue**. After qualifying, open **Standings** and press Enter to inspect the starting grid.
+
+A clean checkout does not provision the separate 5X2 game directory, generated grids, track library, local car models or build-specific launcher manifest. Installing the DLL alone will not enable this menu. Keep existing saves and original game files separate. The qualifying grid survived a restart in the Real80 test. End-of-race championship points still need an in-game check.
+
 Mod and toolkit for **Big Scale Racing v1.11 B** (BumbleBeast, 4Space engine, Direct3D 7).
 
 The project has two parts that work together:
@@ -20,12 +32,14 @@ All options appear as extra rows in the game's own menus (**QUICK RACE**, **TIME
 | Feature | Description |
 | :--- | :--- |
 | **31 cars in every race** | Up to 30 opponents in OPEN RACE and in CUP RACE. The stock game limits CUP RACE to 24 opponents because each class has only 24 drivers. The mod tops up the driver pool in memory (copies of the class drivers with unique names). Game data files are not changed. |
-| **DIRECTION** | `NORMAL` / `REVERSE`. Every track can be driven backwards. Reverse tracks use their own start grid (`*_meta_rev.fso`). |
+| **DIRECTION** | `NORMAL` / `REVERSE` / `MIRROR` / `MIRROR REV`. Every track can be driven backwards. Reverse tracks use their own start grid (`*_meta_rev.fso`). `MIRROR` drives a track as its mirror image: the 3D view, the minimap (with the car arrows and sector rings) and your steering are flipped, while the HUD and texts stay readable. No track file is changed. Experimental: texts on the cars and the track still appear mirrored and the sound is not panned the other way. |
 | **RACE MODE** | `STANDARD`, `ELIMINATOR`, `SECTORS`, `CLASS`, `TEAMS`. See [docs/race-modes.md](docs/race-modes.md). |
 | **AI SKILL** | Five levels, `EASY` to `NIGHTMARE`. Difficulty comes from the AI's driving style only (throttle limits, rubber-banding, cornering speed, braking distance). No level gives the AI extra engine power. `NORMAL` is the original game AI and `EASY` also has a weaker engine. |
 | **START POS** | `BACK` / `MIDDLE` / `FRONT` / `RANDOM`. |
 | **GHOST MODE** | Cars do not collide with each other. Works in every race mode. |
 | **UI SCALE / UI FILTER** | 100% to 200% HUD and menu scale, sharp or smooth scaling, for HD displays. |
+| **CAMERA FOV** | Widens the horizontal field of view of the race cameras by 5 to 30 degrees (stock: 80). Set it in `OPTIONS > DISPLAY`, in the `DISPLAY` entry of the pause menu, or in the live menu. |
+| **LAP DELTA** | `OFF` / `ON`. A panel in the lower left corner shows the time difference to your best lap while you drive (green = faster, orange = slower), and the last and best lap times. Set it in `OPTIONS > DISPLAY` or in the `DISPLAY` entry of the pause menu. |
 | **Live physics menu** | `Insert` opens a trainer-style menu drawn in Direct3D 7 (works in exclusive fullscreen). Numpad keys change torque, RPM, gravity, drivetrain, grip, steering and brakes of your car while you drive. See [modmenu/README.md](modmenu/README.md). |
 | **Minimap** | Native vector arrows and two-digit position badges. |
 | **Crash fixes** | Fixes for crashes with 13+ cars (HUD position table, collision pair buffers) and for AI line lookups on tracks with fewer AI lines. |
@@ -40,7 +54,7 @@ The settings are stored in `bsr_mod.ini` in the game folder.
 - To run the Mod Suite: Python 3.9 or newer with Tkinter (developed on 3.12). No `pip` packages are needed. The installer from python.org includes Tkinter.
 - To build the mod yourself: Rust with the `i686-pc-windows-msvc` target.
 
-## Installation
+## Base mod installation
 
 1. Put this repository **inside the game folder**, so the path is `<game folder>\BSR_ModTools`. The Mod Suite finds the game folder as the parent of the repository folder.
 2. Create the `!Backup_oem` backup described above.

@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### 10A.4 source preview
+
+- Added the 3D track editor, weather and season controls, launcher and grouped race setup.
+- Added Sprint Cup and World Championship, separate season saves, standings and qualifying grid persistence.
+- Added a Windows x86 build and offline test script. Full 5X2 setup on a clean installation is pending.
+
+### Game mod (`bamms.dll`)
+
+- **CAMERA FOV**: `STOCK` and `+5` to `+30 DEG` for the race cameras. Set it in `OPTIONS > DISPLAY`, in the new `DISPLAY` entry of the pause menu (under `SOUND`), or in the live menu. The change is applied at once, without switching the camera.
+- The in-race `DISPLAY` menu also has `UI SCALE` and `UI FILTER`. All rows stay in step with each other.
+
 ## 1.0.0
 
 First complete release. It follows the first upload (Mod Suite 2.2, Numpad menu 0.4, reverse tracks).

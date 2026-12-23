@@ -112,6 +112,74 @@ unsafe fn rating(rec: usize, skill: usize) -> f32 {
     *((rec + 0xB4 + 4 * skill) as *const f32)
 }
 
+
+// Apply a balanced, temporary eligibility mask for standard Open Race.
+// Preserve native driver records, ratings, skins and player physics.
+fn quotas(available:&[usize],n:usize,custom:bool)->Option<Vec<usize>> {
+    let mut q=vec![0;available.len()];
+    let mut left=n;
+    if custom && n>0 {
+        q[3]=n.div_ceil(6).min(5).min(available[3]);
+        left-=q[3];
+    }
+    while left>0{
+        let old=left;
+        for (i,&count) in available.iter().enumerate(){
+            if left>0 && q[i]<count && (!custom || i!=3 || n==1){
+                q[i]+=1;left-=1;
+            }
+        }
+        if old==left{return None}
+    }
+    Some(q)
+}
+#[test]
+fn open_field(){
+    for n in 1..=31{
+        for custom in [false,true]{
+            let q=quotas(&[24;13],n,custom).unwrap();
+            assert_eq!(q.iter().sum::<usize>(),n);
+            if n==1 && custom{assert_eq!(q[3],1)}
+            if n==30{assert!(q.iter().all(|&x|x>0));if custom{assert_eq!(q[3],5)}}
+        }
+    }
+    assert!(quotas(&[0;13],30,true).is_none());
+}
+pub(crate) unsafe fn open_field_mask(app:usize)->Option<(SetupRestore,Vec<(usize,u8)>)>{
+    let si=read_setup(app)?;
+    if si.race_type==0 || !(1..=31).contains(&si.n_opp){return None}
+    let race=safe_read_u32(0x004E9804).unwrap_or(0) as usize;
+    let custom=bandit::grid_pending(race);
+    if si.n_opp==1 && !custom{return None}
+    let pool=pool_open(app)?;
+    let special=map_player_class(app,10)==Some(10);
+    let mut lists:Vec<_>=(0..if special{13}else{10}).map(|c|pool.enabled_of(c)).collect();
+    let counts=lists.iter().map(Vec::len).collect::<Vec<_>>();
+    let q=quotas(&counts,si.n_opp as usize,custom)?;
+    let mut saved=Vec::new();
+    let mut keep=vec![false;pool.count];
+    let skill=si.skill.min(7) as usize;
+    for (list,&take) in lists.iter_mut().zip(&q){
+        list.sort_by(|&a,&b|rating(pool.rec(a),skill).total_cmp(&rating(pool.rec(b),skill)));
+        for j in spread(list.len(),take){keep[list[j]]=true;}
+    }
+    let mut restore=SetupRestore{setup:si.setup,n_opp:si.n_opp,race_type:si.race_type,player_cls:None};
+    if special {
+        let mut st=lock().lock().ok()?;
+        st.restore_cls=Some((si.setup,si.player_cls));
+        restore.player_cls=Some(si.player_cls);
+        *((si.setup+0x24) as *mut u32)=10;
+    }
+    for (i,&ok) in keep.iter().enumerate(){
+        let rec=pool.rec(i);
+        let flag=*(rec as *const u8);
+        saved.push((rec,flag));
+        if !ok{*(rec as *mut u8)=0;}
+    }
+    log_debug(&format!("[8D1a] Open custom={custom} counts={counts:?} quota={q:?}"));
+    Some((restore,saved))
+}
+
 /// Picks the classes and the field split, then enables only the wanted drivers in the pool and forces the engine's
 /// multi-class (OPEN RACE) selection for this one call. Returns the setup values to restore afterwards, or `None`
 /// when the mode cannot be applied (the normal selection then runs and the race is not classified by class).
@@ -133,7 +201,7 @@ pub(crate) unsafe fn prepare(app: usize) -> Option<SetupRestore> {
     if !can_override && si.player_cls < 10 {
         cands.retain(|&c| c < 10);
     }
-    let k_want = IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, 11) as usize + 2;
+    let k_want = IN_GAME_CLASS_COUNT.load(Ordering::Relaxed).clamp(0, CLASS_COUNT_OPTIONS as i32 - 1) as usize + 2;
     let total = si.n_opp as usize + 1;
     let k = k_want.min(1 + cands.len()).min(total / 2);
     if k < 2 {

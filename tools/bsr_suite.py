@@ -33,6 +33,7 @@ from bsr_reverse import (
     get_track_pair_info,
 )
 from bsr_track_editor import TrackEditorWindow
+from bsr_layout_editor import LayoutEditorWindow
 from bsr_physics import (
     CAR_CLASSES,
     TRACKS,
@@ -329,6 +330,13 @@ class BSRModSuite(tk.Tk):
             bg="#1f7a8c", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
             command=self._build_permanent_tracks_ui
         ).pack(side="right", fill="x", expand=True, padx=(6, 0))
+        btns2 = ttk.Frame(self.tab_trk, style="Card.TFrame")
+        btns2.pack(fill="x", padx=14, pady=(0, 6))
+        tk.Button(
+            btns2, text="Edytor własnych tras (rysowanie, wzniesienia, generator, test w grze)",
+            bg="#27ae60", fg="white", relief="flat", font=("Segoe UI", 9, "bold"), pady=8,
+            command=lambda: LayoutEditorWindow(self, self.game_root)
+        ).pack(fill="x", expand=True)
 
         ttk.Label(
             self.tab_trk,

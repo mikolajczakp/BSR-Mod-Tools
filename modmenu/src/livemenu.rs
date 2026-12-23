@@ -6,6 +6,12 @@
 //!   Numpad 4 / 6  decrease / increase the selected value
 //!   Numpad 5      reset the selected value, or run the preset
 //!
+//! For keyboards without a Numpad the letters I K J L U do the same as Numpad 8 2 4 6 5 (only while the menu is open
+//! and the game window has the focus). The Numpad keys stay as they were.
+//!
+//! The CAMERA FOV row is not a physics value: it is the saved display setting of `camera.rs`, so it works in every race
+//! and stays after the game is closed.
+//!
 //! The old menu was a layered Win32 window. It is invisible in Direct3D 7 exclusive fullscreen, so the panel is now
 //! drawn with the same primitives as the other HUD panels: coloured quads (`sectors::draw_tris`) and the game's own
 //! HUD fonts. The panel is drawn from the minimap sprite hook once per frame. A frame that was drawn is also the proof
@@ -58,12 +64,25 @@ static HINT_SHOWN: AtomicBool = AtomicBool::new(false);
 
 /// A frame was drawn less than this many milliseconds ago: a race is on screen.
 const LIVE_WINDOW_MS: u32 = 500;
+/// Index of the CAMERA FOV row (a display setting, kept outside `ModConfig`).
+const ROW_FOV: usize = 8;
+/// Letter keys that work like the Numpad keys while the menu is open: I = Num 8, K = Num 2, J = Num 4, L = Num 6, U = Num 5.
+const VK_I: c_int = 0x49;
+const VK_J: c_int = 0x4A;
+const VK_K: c_int = 0x4B;
+const VK_L: c_int = 0x4C;
+const VK_U: c_int = 0x55;
+/// Index of the FREE CAMERA row (on / off, see `freecam.rs`).
+const ROW_FREECAM: usize = 11;
+const ROW_SPEEDO: usize = 12;
+const ROW_NITRO: usize = 13;
+const ROW_SLIP: usize = 14;
 const HINT_MS: u64 = 5000;
 
 /// Longest values the rows can show. They keep the panel width constant while a value changes.
-const WIDEST_VALUES: [&str; 3] = ["< SPORT (30/70) >", "< 25.0 M/S2 >", "< 2.50X >"];
+const WIDEST_VALUES: [&str; 4] = ["< SPORT (30/70) >", "< 25.0 M/S2 >", "< 2.50X >", "< +30 DEG >"];
 
-fn race_on_screen() -> bool {
+pub(crate) fn race_on_screen() -> bool {
     let last = LAST_DRAW_TICK.load(Ordering::Relaxed);
     last != 0 && unsafe { GetTickCount() }.wrapping_sub(last) < LIVE_WINDOW_MS
 }
@@ -74,17 +93,32 @@ pub(crate) fn start_input_thread() {
         return;
     }
     thread::spawn(|| unsafe {
-        let keys = [VK_INSERT, VK_NUMPAD8, VK_NUMPAD2, VK_NUMPAD4, VK_NUMPAD6, VK_NUMPAD5];
-        let mut prev = [false; 6];
+        // (key that is polled, key whose action it triggers): the Numpad keys, and the letters I K J L U for keyboards
+        // without a Numpad (laptops). The letters only count while the game window has the focus.
+        let keys: [(c_int, c_int); 11] = [
+            (VK_INSERT, VK_INSERT),
+            (VK_NUMPAD8, VK_NUMPAD8),
+            (VK_NUMPAD2, VK_NUMPAD2),
+            (VK_NUMPAD4, VK_NUMPAD4),
+            (VK_NUMPAD6, VK_NUMPAD6),
+            (VK_NUMPAD5, VK_NUMPAD5),
+            (VK_I, VK_NUMPAD8),
+            (VK_K, VK_NUMPAD2),
+            (VK_J, VK_NUMPAD4),
+            (VK_L, VK_NUMPAD6),
+            (VK_U, VK_NUMPAD5),
+        ];
+        let mut prev = [false; 11];
         loop {
             let live = race_on_screen();
             if !live {
                 MENU_OPEN.store(false, Ordering::Relaxed);
             }
-            for (i, &vk) in keys.iter().enumerate() {
-                let down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+            let focus = freecam::game_has_focus();
+            for (i, &(poll, action)) in keys.iter().enumerate() {
+                let down = (GetAsyncKeyState(poll) as u16 & 0x8000) != 0 && (poll == action || focus);
                 if down && !prev[i] && live {
-                    handle_key(vk);
+                    handle_key(action);
                 }
                 prev[i] = down;
             }
@@ -101,6 +135,48 @@ unsafe fn handle_key(vk: c_int) {
     let (freq, ms) = if vk == VK_INSERT {
         MENU_OPEN.store(!is_open, Ordering::Relaxed);
         (if is_open { 520 } else { 880 }, 45)
+    } else if is_open && matches!(vk, VK_NUMPAD4 | VK_NUMPAD5 | VK_NUMPAD6) && cfg_lock().lock().unwrap().selected == ROW_FOV {
+        // The camera row is a saved display setting, so it is changed without holding the physics settings lock
+        // (saving the ini file takes a moment and the physics thread reads those settings every step).
+        match vk {
+            VK_NUMPAD4 => {
+                camera::step(-1);
+                (480, 25)
+            }
+            VK_NUMPAD6 => {
+                camera::step(1);
+                (720, 25)
+            }
+            _ => {
+                camera::reset();
+                (900, 50)
+            }
+        }
+    } else if is_open && matches!(vk, VK_NUMPAD4 | VK_NUMPAD5 | VK_NUMPAD6) && cfg_lock().lock().unwrap().selected == ROW_FREECAM {
+        // Free camera: Num 6 on, Num 4 off, Num 5 toggles. The menu closes so that the hint line shows.
+        let want = match vk {
+            VK_NUMPAD4 => false,
+            VK_NUMPAD6 => true,
+            _ => !freecam::is_active(),
+        };
+        match freecam::set_active(want) {
+            Ok(()) => {
+                if want {
+                    MENU_OPEN.store(false, Ordering::Relaxed);
+                    show_toast("FREE CAM: WASD MOVE  ARROWS LOOK  PGUP/PGDN", 7000);
+                }
+                (if want { 720 } else { 480 }, 40)
+            }
+            Err(msg) => {
+                MENU_OPEN.store(false, Ordering::Relaxed);
+                show_toast(msg, 4000);
+                (200, 80)
+            }
+        }
+    } else if is_open && matches!(vk, VK_NUMPAD4 | VK_NUMPAD5 | VK_NUMPAD6) && matches!(cfg_lock().lock().unwrap().selected, ROW_SPEEDO | ROW_NITRO | ROW_SLIP) {
+        let sel = cfg_lock().lock().unwrap().selected;
+        let on = arcade::toggle(sel);
+        (if on { 720 } else { 480 }, 30)
     } else if is_open {
         let mut c = cfg_lock().lock().unwrap();
         match vk {
@@ -148,8 +224,29 @@ fn menu_rows(c: &ModConfig) -> [(String, String, bool); MENU_ITEMS] {
         ("REAR GRIP".into(), format!("< {:.2}X >", c.rear_grip), changed(c.rear_grip)),
         ("STEERING".into(), format!("< {:.2}X >", c.steer_mul), changed(c.steer_mul)),
         ("BRAKES".into(), format!("< {:.2}X >", c.brake_mul), changed(c.brake_mul)),
+        ("CAMERA FOV".into(), camera::live_label(), camera::IN_GAME_CAM_FOV.load(Ordering::Relaxed) != 0),
         ("PRESET: DRIFT".into(), "NUM 5".into(), false),
-        ("RESET ALL".into(), "NUM 5".into(), false),
+        ("RESET PHYSICS".into(), "NUM 5".into(), false),
+        (
+            "FREE CAMERA".into(),
+            if freecam::is_active() { "< ON >".into() } else { "< OFF >".into() },
+            freecam::is_active(),
+        ),
+        (
+            "SPEEDOMETER".into(),
+            if arcade::SPEEDO_ON.load(Ordering::Relaxed) { "< ON >".into() } else { "< OFF >".into() },
+            arcade::SPEEDO_ON.load(Ordering::Relaxed),
+        ),
+        (
+            "NITRO (LSHIFT)".into(),
+            if arcade::NITRO_ON.load(Ordering::Relaxed) { "< ON >".into() } else { "< OFF >".into() },
+            arcade::NITRO_ON.load(Ordering::Relaxed),
+        ),
+        (
+            "SLIPSTREAM".into(),
+            if arcade::SLIP_ON.load(Ordering::Relaxed) { "< ON >".into() } else { "< OFF >".into() },
+            arcade::SLIP_ON.load(Ordering::Relaxed),
+        ),
     ]
 }
 
@@ -191,7 +288,7 @@ pub(crate) unsafe fn draw_panel(renderer: usize) {
 
     // Lines are numbered from the top: 0 = title, 1..=MENU_ITEMS = rows, then the help lines.
     let title = "LIVE MOD MENU (INSERT)";
-    let help = ["NUM 8/2: SELECT   NUM 4/6: CHANGE", "NUM 5: RESET OR PRESET   INSERT: CLOSE"];
+    let help = ["NUM 8/2 OR I/K: SELECT   NUM 4/6 OR J/L: CHANGE", "NUM 5 OR U: RESET OR PRESET   INSERT: CLOSE"];
     let c = *cfg_lock().lock().unwrap();
     let rows = menu_rows(&c);
 

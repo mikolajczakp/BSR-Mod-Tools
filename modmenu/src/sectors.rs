@@ -680,7 +680,10 @@ unsafe fn minimap_dot(race: usize, gate: usize) -> Option<(i32, i32)> {
     if x == 0 && y == 0 {
         return None;
     }
-    Some((x + MM_ORIGIN_X.load(Ordering::Relaxed), y + MM_ORIGIN_Y.load(Ordering::Relaxed)))
+    let vx = x + MM_ORIGIN_X.load(Ordering::Relaxed);
+    // MIRROR: the map is drawn mirrored; the dot (a sprite whose centre is dot + 3) moves to the mirrored place.
+    let vx = if mirror::map_flipped() { (mirror::map_flip_x(vx as f32 + 3.0) - 3.0).round() as i32 } else { vx };
+    Some((vx, y + MM_ORIGIN_Y.load(Ordering::Relaxed)))
 }
 
 fn build_panel(st: &SectorState, p1: usize, now: f32) -> Option<Panel> {
@@ -749,16 +752,20 @@ pub(crate) struct Quad {
 
 /// Draws coloured triangles (screen pixels, y down) with alpha blending and restores the D3D7 state afterwards.
 pub(crate) unsafe fn draw_tris(renderer: usize, verts: &[D3dTlVertex]) {
+    draw_layer(renderer,verts,false);
+}
+
+pub(crate) unsafe fn draw_layer(renderer:usize,verts:&[D3dTlVertex],depth:bool) -> Option<i32> {
     if verts.is_empty() || renderer < 0x10000 {
-        return;
+        return None;
     }
-    let Some(dev) = safe_read_u32(renderer + 0xF0).map(|v| v as usize) else { return };
+    let dev = safe_read_u32(renderer + 0xF0)? as usize;
     if dev < 0x10000 {
-        return;
+        return None;
     }
-    let Some(vt) = safe_read_u32(dev).map(|v| v as usize) else { return };
+    let vt = safe_read_u32(dev)? as usize;
     if vt < 0x10000 {
-        return;
+        return None;
     }
     let set_rs: D3dSetRenderStateFn = std::mem::transmute(*((vt + 0x50) as *const usize));
     let get_rs: D3dGetRenderStateFn = std::mem::transmute(*((vt + 0x54) as *const usize));
@@ -787,7 +794,7 @@ pub(crate) unsafe fn draw_tris(renderer: usize, verts: &[D3dTlVertex]) {
     let mut saved_rs = [0u32; 9];
     for (i, &(st, v)) in RS_LIST.iter().enumerate() {
         get_rs(dev, st, &mut saved_rs[i]);
-        set_rs(dev, st, v);
+        set_rs(dev, st, if st==7 && depth {1} else {v});
     }
     let mut saved_tss = [0u32; 4];
     for (i, &(st, v)) in TSS_LIST.iter().enumerate() {
@@ -797,7 +804,7 @@ pub(crate) unsafe fn draw_tris(renderer: usize, verts: &[D3dTlVertex]) {
     let cached_tex = safe_read_u32(renderer + 0x25C).unwrap_or(0) as usize;
     set_tex(dev, 0, 0);
     // D3DPT_TRIANGLELIST = 4, D3DFVF_XYZRHW | D3DFVF_DIFFUSE = 0x44
-    draw_prim(dev, 4, 0x44, verts.as_ptr() as *const c_void, verts.len() as u32, 0);
+    let hr=draw_prim(dev, 4, 0x44, verts.as_ptr() as *const c_void, verts.len() as u32, 0);
     set_tex(dev, 0, cached_tex);
     for (i, &(st, _)) in TSS_LIST.iter().enumerate() {
         set_tss(dev, 0, st, saved_tss[i]);
@@ -805,6 +812,7 @@ pub(crate) unsafe fn draw_tris(renderer: usize, verts: &[D3dTlVertex]) {
     for (i, &(st, _)) in RS_LIST.iter().enumerate() {
         set_rs(dev, st, saved_rs[i]);
     }
+    Some(hr)
 }
 
 pub(crate) fn push_quad(v: &mut Vec<D3dTlVertex>, q: Quad) {

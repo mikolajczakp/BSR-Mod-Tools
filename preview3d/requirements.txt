@@ -1,0 +1,5 @@
+PySide6-Essentials==6.12.1
+shiboken6==6.12.1
+moderngl==5.13.0
+glcontext==3.2.0
+numpy==2.5.5

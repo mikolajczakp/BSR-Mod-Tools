@@ -41,7 +41,7 @@ Points per sector, in the style of the Sector Shootout in Need for Speed: ProStr
 
 Cars of several classes race on one track. You are ranked only against the cars of your own class.
 
-- `RACE TYPE` becomes a `CLASSES` spinner (2 to 13). The other classes are drawn from all 13 classes of the game.
+- `RACE TYPE` becomes a `CLASSES` spinner (2 to 12). All 13 classes remain eligible. Older `class_count=11` settings are capped at index 10 (12 classes).
 - `OPPONENTS` follows the number of classes `k`: the minimum is `2k-1` and the value changes in steps of `2k`.
 - The grid is ordered by the strength of the class (computed from engine torque and RPM in the physics files): the weakest class starts last. The player is placed in the block of their own class according to `START POS`.
 - The standings and the position shown in the HUD count only the player's class. A list of the classes is shown under the minimap, and the minimap shows only the arrows of your class.

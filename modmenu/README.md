@@ -44,8 +44,11 @@ Press `Insert` during a race. The menu works in exclusive fullscreen and in a wi
 | `FRONT GRIP`, `REAR GRIP` | 0.15x to 2.50x | 0.05 |
 | `STEERING` | 0.5x to 2.5x | 0.1 |
 | `BRAKES` | 0.5x to 4.0x | 0.25 |
+| `CAMERA FOV` | `STOCK`, `+5 DEG` to `+30 DEG` | 5 degrees |
 | `PRESET: DRIFT` | rear-wheel drive, loose rear, deep steering | |
-| `RESET ALL` | everything back to stock | |
+| `RESET PHYSICS` | all physics rows back to stock (does not touch `CAMERA FOV`) | |
+
+`CAMERA FOV` is not a physics value. It is the same saved setting as `OPTIONS > DISPLAY > CAMERA FOV`: it widens the horizontal view angle of the race cameras (stock 80 degrees), takes effect at once and is kept in `bsr_mod.ini`.
 
 The arrow keys are never used, so steering is not affected. The keys are read only while a race is drawn on screen. Numpad presses in the game menus change nothing.
 

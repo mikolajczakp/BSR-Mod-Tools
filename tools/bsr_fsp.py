@@ -15,6 +15,27 @@ from bsr_crypto import xor_transform
 
 FMT_BPP = {2: 2, 4: 2, 5: 2, 7: 3, 11: 4}
 
+# Format 1 has a plain 256-entry BGRA palette *before* the encrypted
+# index stream. Only the latter is counted in the header's payload size.
+SHADOW_PALETTE = bytes(c for i in range(255,-1,-1) for c in (i,i,i,255))
+
+
+def encode_shadow(w, h, indices, flags=1):
+    if min(w,h)<1 or len(indices)!=w*h:
+        raise ValueError('Invalid shadow dimensions')
+    payload = xor_transform(_rle_encode(indices,1),0)
+    return struct.pack('<5I',w,h,1,flags,len(payload))+SHADOW_PALETTE+payload
+
+
+def read_indexed(data):
+    w,h,fmt,flags,n = struct.unpack('<5I',data[:20])
+    if fmt!=1 or min(w,h)<1 or len(data)!=1044+n:
+        raise ValueError('Invalid indexed FSP length or missing palette')
+    pixels = _rle_decode(xor_transform(data[1044:],0),1,w*h)
+    if len(pixels)!=w*h:
+        raise ValueError('Incomplete indexed FSP')
+    return w,h,data[20:1044],pixels
+
 
 def _rle_decode(dec: bytes, bpp: int, expected_pixels: int) -> bytes:
     out = bytearray()

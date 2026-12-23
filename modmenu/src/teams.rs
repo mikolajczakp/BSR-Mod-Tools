@@ -177,6 +177,12 @@ unsafe fn skin_name(app: usize, skin: u32) -> String {
 }
 
 /// Three-letter tag put in front of the driver names: the first letters of the team name.
+pub(crate) fn paint_index(race:usize,player:usize)->Option<usize>{
+    if !active(){return None}
+    let s=lock().lock().ok()?;
+    if s.race!=race{return None}
+    s.team_of.get(&player).copied().filter(|&t|t<TEAM_COLORS.len())
+}
 fn team_tag(name: &str, team: usize) -> String {
     let t: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).take(3).collect();
     if t.is_empty() {

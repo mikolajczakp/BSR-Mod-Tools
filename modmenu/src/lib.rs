@@ -18,12 +18,34 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod sqrt_guard;
+mod arcade;
+mod camera;
+mod custom;
+mod track_type;
+mod bandit;
 mod classes;
 mod diag;
+use diag::events;
+mod diagrec;
+mod freecam;
 mod hudlist;
 mod livemenu;
+mod mirror;
 mod sectors;
 mod teams;
+mod telemetry;
+mod records;
+mod replay;
+mod spawn_log;
+mod surface;
+mod roads;
+mod pace;
+mod trace6;
+mod trace6f;
+mod recovery;
+mod traffic;
+mod surface_hud;
 
 // --- Minimal Win32 FFI ---
 type HModule = *mut c_void;
@@ -134,6 +156,14 @@ const VA_MENU_CALC_POS: usize = 0x0041_78C0;
 const VA_CALL_MENU_POS_1: usize = 0x0041_92D9;
 const VA_CALL_MENU_POS_2: usize = 0x0041_9879;
 const VA_DISP_SPACER_CALL: usize = 0x0043_1693; // OPTIONS -> DISPLAY menu!
+/// Spacer call of menu 0x24, the in-race "DISPLAY" menu (PARTICLES, GAMMA). The stock pause menu hides its entry.
+const VA_RACE_DISP_SPACER_CALL: usize = 0x0043_3A81;
+/// `AddItem` call of the SOUND entry in the pause menu builder (0x4344F0); the DISPLAY entry is added right after it.
+const VA_PAUSE_SOUND_CALL: usize = 0x0043_45B8;
+/// Menu type of the in-race DISPLAY menu (the `flags` of the stock pause-menu entry).
+const MENU_TYPE_RACE_DISPLAY: u32 = 0x24;
+/// Global `GameApp*`.
+const VA_APP_GLOBAL: usize = 0x004E_827C;
 const VA_SR_AFTER_TRACK: usize = 0x0043_1D01;
 const VA_SR_AFTER_OPP: usize = 0x0043_1E02;
 const VA_TT_AFTER_TRACK: usize = 0x0043_1AF8;
@@ -216,7 +246,7 @@ static IN_GAME_REVERSE: AtomicI32 = AtomicI32::new(0);       // 0=NORMAL, 1=REVE
 static IN_GAME_AI_TIER: AtomicI32 = AtomicI32::new(1);       // 0=EASY, 1=OEM, 2=HARD, 3=EXPERT, 4=NIGHTMARE
 static IN_GAME_START_POS: AtomicI32 = AtomicI32::new(0);     // 0=BACK(OEM), 1=MIDDLE, 2=FRONT(POLE), 3=RANDOM
 static IN_GAME_RACE_MOD: AtomicI32 = AtomicI32::new(0);      // 0=STANDARD, 2=ELIMINATOR, 3=SECTORS, 4=TEAMS, 5=CLASS (1 = legacy GHOST, now a separate toggle)
-static IN_GAME_CLASS_COUNT: AtomicI32 = AtomicI32::new(1);   // CLASS: 0 = 2 classes ... 11 = 13 classes (player's class included)
+static IN_GAME_CLASS_COUNT: AtomicI32 = AtomicI32::new(1);   // CLASS: zero-based selection, including the player's class
 static IN_GAME_TEAM_COUNT: AtomicI32 = AtomicI32::new(1);    // TEAMS: index into teams::TEAM_COUNTS (0 = 2 teams .. 6 = 8 teams)
 static IN_GAME_GHOST: AtomicI32 = AtomicI32::new(0);         // 0=OFF, 1=ON: no car-to-car collisions, works with every RACE MOD
 static IN_GAME_ELIM_TIME: AtomicI32 = AtomicI32::new(1);     // ELIMINATOR: index into ELIM_SECONDS (time between eliminations), shown in the RACE LENGTH row
@@ -304,8 +334,17 @@ static SR_ITEM_AI: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_START_POS: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_RACE_MOD: AtomicUsize = AtomicUsize::new(0);
 static SR_ITEM_GHOST: AtomicUsize = AtomicUsize::new(0);
-static DISP_ITEM_SCALE: AtomicUsize = AtomicUsize::new(0);
-static DISP_ITEM_FILTER: AtomicUsize = AtomicUsize::new(0);
+// DISPLAY rows: slots 0..3 live in OPTIONS -> DISPLAY (menu 6), slots 3..6 in the in-race DISPLAY menu (0x24).
+// Order inside a menu: UI SCALE, UI FILTER, CAMERA FOV, LAP DELTA. `DISP_LAST` is the value the row showed when it was last seen,
+// so a row that differs from it was changed by the player.
+const DISP_ROWS: usize = 6;
+static TRACK_INFO: AtomicI32 = AtomicI32::new(1);
+static mut GRIP_OPTIONS:[*const c_char;2]=[ptr::null();2];
+static mut INFO_OPTIONS:[*const c_char;2]=[ptr::null();2];
+const NO_ITEM: AtomicUsize = AtomicUsize::new(0);
+const NO_LAST: AtomicI32 = AtomicI32::new(-1);
+static DISP_ITEMS: [AtomicUsize; DISP_ROWS * 2] = [NO_ITEM; DISP_ROWS * 2];
+static DISP_LAST: [AtomicI32; DISP_ROWS * 2] = [NO_LAST; DISP_ROWS * 2];
 
 static LAST_DOTS_FLIPPED_RACE: AtomicUsize = AtomicUsize::new(0);
 static PLAYER1_OBJ: AtomicUsize = AtomicUsize::new(0);
@@ -314,7 +353,7 @@ static PLAYER1_MODEL_DATA: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_RACE_PTR: AtomicUsize = AtomicUsize::new(0);
 static SPAWN_QUEUE: OnceLock<Mutex<Vec<(usize, usize, usize)>>> = OnceLock::new();
 
-// Eliminator state (Last Man Standing — race-clock synced, pauses with ESC!)
+// Eliminator state (Last Man Standing Ă˘â‚¬â€ť race-clock synced, pauses with ESC!)
 struct EliminatorState {
     race: usize,
     next_elim_sec: f32,
@@ -384,10 +423,12 @@ static MID_TORQUE_STATE: OnceLock<Mutex<HashMap<usize, (f64, f64)>>> = OnceLock:
 
 // Static null-terminated C strings for native in-game menu spinners
 static LBL_DIRECTION: &[u8] = b"DIRECTION\0";
-static HLP_DIRECTION: &[u8] = b"Drive track forward or in reverse.\0";
+static HLP_DIRECTION: &[u8] = b"Drive the track forward or in reverse, and optionally as its mirror image (the view and the steering are mirrored).\0";
 static OPT_DIR_0: &[u8] = b"NORMAL\0";
 static OPT_DIR_1: &[u8] = b"REVERSE\0";
-static mut OPTS_DIRECTION: [*const c_char; 2] = [ptr::null(); 2];
+static OPT_DIR_2: &[u8] = b"MIRROR\0";
+static OPT_DIR_3: &[u8] = b"MIRROR REV\0";
+static mut OPTS_DIRECTION: [*const c_char; 4] = [ptr::null(); 4];
 
 static LBL_AI_SKILL: &[u8] = b"AI SKILL\0";
 static HLP_AI_SKILL: &[u8] = b"AI pace & real physics boost (Easy..Nightmare).\0";
@@ -429,8 +470,8 @@ static OPT_CC_7: &[u8] = b"9 CLASSES\0";
 static OPT_CC_8: &[u8] = b"10 CLASSES\0";
 static OPT_CC_9: &[u8] = b"11 CLASSES\0";
 static OPT_CC_10: &[u8] = b"12 CLASSES\0";
-static OPT_CC_11: &[u8] = b"13 CLASSES\0";
-const CLASS_COUNT_OPTIONS: usize = 12;
+// OQ-18: 13 simultaneous classes crashed at 0x004A37D1. Keep all car IDs available.
+const CLASS_COUNT_OPTIONS: usize = 11; // 2..=12 classes
 static mut OPTS_CLASS_COUNT: [*const c_char; CLASS_COUNT_OPTIONS] = [ptr::null(); CLASS_COUNT_OPTIONS];
 
 static LBL_TEAM_COUNT: &[u8] = b"TEAMS\0";
@@ -471,10 +512,17 @@ static OPT_SC_4: &[u8] = b"200%\0";
 static mut OPTS_UI_SCALE: [*const c_char; 5] = [ptr::null(); 5];
 
 static LBL_UI_FILTER: &[u8] = b"UI FILTER\0";
+static LBL_PAUSE_DISPLAY: &[u8] = b"DISPLAY\0";
+static HLP_PAUSE_DISPLAY: &[u8] = b"\n\nAdjust UI scale, UI filter and camera field of view.\0";
 static HLP_UI_FILTER: &[u8] = b"Sharp (pixel-crisp) or Smooth (linear) 2D scaling.\0";
 static OPT_UF_0: &[u8] = b"SHARP\0";
 static OPT_UF_1: &[u8] = b"SMOOTH\0";
 static mut OPTS_UI_FILTER: [*const c_char; 2] = [ptr::null(); 2];
+
+/// DIRECTION spinner value: bit 0 = REVERSE, bit 1 = MIRROR (0 NORMAL, 1 REVERSE, 2 MIRROR, 3 MIRROR REV).
+fn direction_value() -> i32 {
+    IN_GAME_REVERSE.load(Ordering::Relaxed).clamp(0, 1) | (mirror::IN_GAME_MIRROR.load(Ordering::Relaxed).clamp(0, 1) << 1)
+}
 
 fn current_ui_scale() -> f32 {
     let idx = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4) as usize;
@@ -485,13 +533,23 @@ fn ensure_ini_loaded() {
     if INI_LOADED.swap(true, Ordering::SeqCst) {
         return;
     }
+    events::configure("NORMAL");
     if let Ok(txt) = std::fs::read_to_string("bsr_mod.ini") {
         for line in txt.lines() {
             if let Some((k, v)) = line.trim().split_once('=') {
                 let key = k.trim().to_ascii_lowercase();
+                if key == "diagnostics_level" {
+                    events::configure(v.trim());
+                    continue;
+                }
+                if key == "custom" {
+                    custom::set_wanted(v.trim());
+                    continue;
+                }
                 if let Ok(val) = v.trim().parse::<i32>() {
                     match key.as_str() {
                         "reverse" => IN_GAME_REVERSE.store(val.clamp(0, 1), Ordering::Relaxed),
+                        "mirror" => mirror::IN_GAME_MIRROR.store(val.clamp(0, 1), Ordering::Relaxed),
                         "ai_difficulty" => IN_GAME_AI_TIER.store(val.clamp(0, 4), Ordering::Relaxed),
                         "start_pos" => IN_GAME_START_POS.store(val.clamp(0, 3), Ordering::Relaxed),
                         "race_mod" => match val {
@@ -512,6 +570,11 @@ fn ensure_ini_loaded() {
                         "elim_time" => IN_GAME_ELIM_TIME.store(val.clamp(0, ELIM_SECONDS.len() as i32 - 1), Ordering::Relaxed),
                         "ui_scale" => IN_GAME_UI_SCALE_IDX.store(val.clamp(0, 4), Ordering::Relaxed),
                         "ui_filter" => IN_GAME_UI_FILTER.store(val.clamp(0, 1), Ordering::Relaxed),
+                        "cam_fov" => camera::IN_GAME_CAM_FOV.store(val.clamp(0, camera::OPTION_COUNT - 1), Ordering::Relaxed),
+                        "lap_delta" => telemetry::IN_GAME_LAP_DELTA.store(val.clamp(0, 1), Ordering::Relaxed),
+                        "grip_hud" => surface_hud::HUD.store(i32::from(val!=0), Ordering::Relaxed),
+                        "track_info" => TRACK_INFO.store(i32::from(val!=0), Ordering::Relaxed),
+                        "grip_dust" => surface_hud::DUST.store(val!=0, Ordering::Relaxed),
                         _ => {
                             if let Some(i) = key.strip_prefix("ai_torque_pct_").and_then(|s| s.parse::<usize>().ok()) {
                                 if i < 5 {
@@ -532,6 +595,8 @@ fn ensure_ini_loaded() {
             }
         }
     }
+    unsafe { diag::capture_modules(); }
+    events::settings();
 }
 
 fn save_mod_ini() {
@@ -551,10 +616,16 @@ fn save_mod_ini() {
     let et = IN_GAME_ELIM_TIME.load(Ordering::Relaxed).clamp(0, ELIM_SECONDS.len() as i32 - 1);
     let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed).clamp(0, 4);
     let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed).clamp(0, 1);
+    let cf = camera::IN_GAME_CAM_FOV.load(Ordering::Relaxed).clamp(0, camera::OPTION_COUNT - 1);
+    let ld = telemetry::IN_GAME_LAP_DELTA.load(Ordering::Relaxed).clamp(0, 1);
+    let mi = mirror::IN_GAME_MIRROR.load(Ordering::Relaxed).clamp(0, 1);
     let mut body = format!(
-        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nghost={}\nelim_time={}\nclass_count={}\nteam_count={}\nui_scale={}\nui_filter={}\n",
-        rev, ai, sp, rm, gh, et, cc, tc, sc, uf
+        "reverse={}\nai_difficulty={}\nstart_pos={}\nrace_mod={}\nghost={}\nelim_time={}\nclass_count={}\nteam_count={}\nui_scale={}\nui_filter={}\ncam_fov={}\nlap_delta={}\nmirror={}\n",
+        rev, ai, sp, rm, gh, et, cc, tc, sc, uf, cf, ld, mi
     );
+    body.push_str(&format!("grip_hud={}\ngrip_dust={}\n", surface_hud::HUD.load(Ordering::Relaxed) as u8,
+                           surface_hud::DUST.load(Ordering::Relaxed) as u8));
+    body.push_str(&format!("track_info={}\n", TRACK_INFO.load(Ordering::Relaxed)));
     // Keep lab overrides when the menu rewrites the ini (otherwise they would be lost on the first spinner change).
     for i in 0..5 {
         let tp = AI_TORQUE_PCT[i].load(Ordering::Relaxed);
@@ -570,7 +641,54 @@ fn save_mod_ini() {
             body.push_str(&format!("ai_preset_src_{}={}\n", i, ps));
         }
     }
+    body.push_str(&format!("diagnostics_level={}\n", events::level()));
+    body.push_str(&custom::ini_line());
     let _ = std::fs::write("bsr_mod.ini", body);
+}
+
+/// Keeps UI SCALE, UI FILTER and CAMERA FOV in step between OPTIONS -> DISPLAY, the in-race DISPLAY menu and the Live
+/// Menu. A row that differs from the value it showed last was changed by the player: that value is taken over. Then the
+/// current value is written into every row that still shows something else. Returns true when a value changed.
+unsafe fn sync_display_rows() -> bool {
+    let rows: [(&AtomicI32, i32, *const *const c_char, i32); DISP_ROWS] = [
+        (&IN_GAME_UI_SCALE_IDX, 4, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5),
+        (&IN_GAME_UI_FILTER, 1, ptr::addr_of!(OPTS_UI_FILTER) as *const *const c_char, 2),
+        (
+            &camera::IN_GAME_CAM_FOV,
+            camera::OPTION_COUNT - 1,
+            ptr::addr_of!(camera::OPTS_CAM_FOV) as *const *const c_char,
+            camera::OPTION_COUNT,
+        ),
+        (&surface_hud::HUD, 1, ptr::addr_of!(GRIP_OPTIONS).cast(), 2),
+        (&TRACK_INFO, 1, ptr::addr_of!(INFO_OPTIONS).cast(), 2),
+        (&telemetry::IN_GAME_LAP_DELTA, 1, ptr::addr_of!(telemetry::OPTS_LAP_DELTA) as *const *const c_char, 2),
+    ];
+    let mut changed = false;
+    for (k, &(atom, max_v, opts, count)) in rows.iter().enumerate() {
+        for menu in 0..2 {
+            let slot = menu * DISP_ROWS + k;
+            let ptr = DISP_ITEMS[slot].load(Ordering::Relaxed);
+            let Some(v)=diag::spinner_value(ptr,opts as usize,count) else { continue };
+            if v != DISP_LAST[slot].load(Ordering::Relaxed) {
+                DISP_LAST[slot].store(v, Ordering::Relaxed);
+                if (0..=max_v).contains(&v) && v != atom.load(Ordering::Relaxed) {
+                    atom.store(v, Ordering::Relaxed);
+                    changed = true;
+                }
+            }
+        }
+        let cur = atom.load(Ordering::Relaxed);
+        for menu in 0..2 {
+            let slot = menu * DISP_ROWS + k;
+            let ptr = DISP_ITEMS[slot].load(Ordering::Relaxed);
+            let Some(v)=diag::spinner_value(ptr,opts as usize,count) else { continue };
+            if v != cur {
+                *((ptr + 0x28) as *mut i32) = cur;
+            }
+            DISP_LAST[slot].store(cur, Ordering::Relaxed);
+        }
+    }
+    changed
 }
 
 unsafe fn sync_menu_spinner_values() {
@@ -578,22 +696,23 @@ unsafe fn sync_menu_spinner_values() {
 
     let sr_rev = SR_ITEM_REVERSE.load(Ordering::Relaxed);
     let tt_rev = TT_ITEM_REVERSE.load(Ordering::Relaxed);
-    let cur_rev = IN_GAME_REVERSE.load(Ordering::Relaxed);
+    let cur_rev = direction_value();
     let mut next_rev = cur_rev;
     if sr_rev != 0 && IsBadReadPtr((sr_rev + 0x28) as *const c_void, 4) == 0 {
         let v = *((sr_rev + 0x28) as *const i32);
-        if v != cur_rev && (0..=1).contains(&v) {
+        if v != cur_rev && (0..=3).contains(&v) {
             next_rev = v;
         }
     }
     if tt_rev != 0 && next_rev == cur_rev && IsBadReadPtr((tt_rev + 0x28) as *const c_void, 4) == 0 {
         let v = *((tt_rev + 0x28) as *const i32);
-        if v != cur_rev && (0..=1).contains(&v) {
+        if v != cur_rev && (0..=3).contains(&v) {
             next_rev = v;
         }
     }
     if next_rev != cur_rev {
-        IN_GAME_REVERSE.store(next_rev, Ordering::Relaxed);
+        IN_GAME_REVERSE.store(next_rev & 1, Ordering::Relaxed);
+        mirror::IN_GAME_MIRROR.store(next_rev >> 1, Ordering::Relaxed);
         if sr_rev != 0 && IsBadReadPtr((sr_rev + 0x28) as *const c_void, 4) == 0 {
             *((sr_rev + 0x28) as *mut i32) = next_rev;
         }
@@ -617,8 +736,13 @@ unsafe fn sync_menu_spinner_values() {
     sync_one(&SR_ITEM_AI, &IN_GAME_AI_TIER, 4);
     sync_one(&SR_ITEM_START_POS, &IN_GAME_START_POS, 3);
     sync_one(&SR_ITEM_GHOST, &IN_GAME_GHOST, 1);
-    sync_one(&DISP_ITEM_SCALE, &IN_GAME_UI_SCALE_IDX, 4);
-    sync_one(&DISP_ITEM_FILTER, &IN_GAME_UI_FILTER, 1);
+
+    if sync_display_rows() {
+        changed = true;
+    }
+    if custom::sync_items() {
+        changed = true;
+    }
 
     // RACE MOD: the spinner stores an INDEX, which RACE_MOD_VALUES maps to the mode value.
     let rm_item = SR_ITEM_RACE_MOD.load(Ordering::Relaxed);
@@ -795,6 +919,7 @@ unsafe fn update_type_row(menu: usize) {
         *((val + 0x30) as *mut usize) = opts;
         *((val + 0x28) as *mut i32) = idx;
         RT_APPLIED.store(want, Ordering::Relaxed);
+        log_debug(&format!("[Q17] Quick Race mode={mode} id=7 index={idx} count={cnt}"));
         refresh(menu, 0, row);
     } else if want == 0 && applied != 0 {
         let stock = RT_STOCK_IDX.load(Ordering::Relaxed);
@@ -987,6 +1112,7 @@ unsafe fn update_mode_rows(menu: usize) {
         *((val + 0x30) as *mut usize) = ptr::addr_of!(OPTS_ELIM_TIME) as usize;
         *((val + 0x28) as *mut i32) = IN_GAME_ELIM_TIME.load(Ordering::Relaxed).clamp(0, ELIM_SECONDS.len() as i32 - 1);
         RL_APPLIED.store(true, Ordering::Relaxed);
+        log_debug(&format!("[Q17] Quick Race mode=2 id=1 index={} count={}", *((val + 0x28) as *const i32), ELIM_SECONDS.len()));
         refresh(menu, 0, row);
     } else if !want_elim && applied {
         let stock = RL_STOCK_IDX.load(Ordering::Relaxed);
@@ -1066,12 +1192,66 @@ unsafe extern "system" fn hook_create_file_a(
     tmpl: *mut c_void,
 ) -> *mut c_void {
     let orig_fn: CreateFileAFn = std::mem::transmute(ORIG_CREATE_FILE_A.load(Ordering::Relaxed));
+    let mut mapped: Option<CString> = None;
+    let mut spray = None;
     if !lp_file_name.is_null() {
-        if let Ok(path_str) = CStr::from_ptr(lp_file_name).to_str() {
+        if let Ok(orig_path) = CStr::from_ptr(lp_file_name).to_str() {
+            // CUSTOM TRACK: a file of a stock track is read from the custom track's folder (or the donor's file) instead
+            // Lab only: all tracks open their own files.
+            let mapped_str = track_type::preview_path(orig_path);
+            let path_str: &str = match &mapped_str {
+                Some(m) => {
+                    log_debug(&format!("[BSR Mod] Custom track: {} -> {}", orig_path, m));
+                    mapped = CString::new(m.as_str()).ok();
+                    m.as_str()
+                }
+                None => orig_path,
+            };
             let low = path_str.to_ascii_lowercase();
+            if disp==3 && access & 0x40000000 == 0 && low.ends_with(".bin") && low.contains("_weather_") {
+                if let Some(path)=track_type::climate::oem::asset(&low) {
+                    let h=orig_fn(path.as_ptr(),access,share,sec,disp,flags,tmpl);
+                    if h as isize != -1 && !h.is_null() {return h;}
+                    log_debug("[5Z2] open failed, native fallback");
+                    track_type::climate::oem::clear();
+                }
+            }
+            if low.split(['/', '\\']).any(track_type::valid_key) && (low.ends_with("spraymaprain.fsp") || low.ends_with("spraymapsun.fsp")) {
+                spray = Some(low.ends_with("spraymaprain.fsp"));
+            }
+            if low.contains("fx_realschaduw_") && low.ends_with(".fsp") {
+                let is_wet = low.ends_with("_wet.fsp") || low.ends_with("_wet2.fsp");
+                surface::set_game_wet_lightmap(is_wet);
+            }
+            if low.ends_with("shadowmaprain.fsp") {
+                surface::set_game_rain(true);
+            } else if low.ends_with("shadowmapsun.fsp") || low.ends_with("shadowmapsunset.fsp") {
+                surface::set_game_rain(false);
+            }
+            if disp==3 && access & 0x40000000 == 0 && low.ends_with(".fsp") {
+                if let Some(path)=track_type::climate::oem::texture(&low) {
+                    let h=orig_fn(path.as_ptr(),access,share,sec,disp,flags,tmpl);
+                    if h as isize != -1 && !h.is_null() {return h;}
+                    log_debug("[5Z3] open failed, native fallback");
+                }
+            }
             // 1. Track meta file (*_meta.fso) -> redirect to *_meta_rev.fso if REVERSE enabled
             if low.ends_with("_meta.fso") && !low.ends_with("_meta_rev.fso") {
                 ensure_ini_loaded();
+                let meta = std::path::Path::new(orig_path);
+                let sidecar = low.rsplit(['/', '\\']).next()
+                    .and_then(|name| name.strip_suffix("_meta.fso"))
+                    .filter(|key| track_type::valid_key(key))
+                    .and_then(|key| Some(meta.parent()?.join(key).join(meta.file_name()?)))
+                    .and_then(|path| path.to_str().map(str::to_owned));
+                log_debug(&format!("[5S4E4] meta={orig_path} sidecar={sidecar:?}"));
+                track_type::card::loaded(sidecar.as_deref());
+                spawn_log::reset();
+                pace::load(sidecar.as_deref());
+                LAST_RACE_SIG.store(0,Ordering::Relaxed);
+                records::load(Some(sidecar.as_deref().unwrap_or(path_str)));
+                custom::on_track_load(sidecar.as_deref());
+                surface::load(orig_path, sidecar.as_deref());
                 sync_menu_spinner_values();
                 // Always reset flipped-dots guard on every fresh track load (heap allocator may reuse Race* address!)
                 LAST_DOTS_FLIPPED_RACE.store(0, Ordering::Relaxed);
@@ -1104,7 +1284,17 @@ unsafe extern "system" fn hook_create_file_a(
             }
         }
     }
-    orig_fn(lp_file_name, access, share, sec, disp, flags, tmpl)
+    let target = match &mapped {
+        Some(c) => c.as_ptr(),
+        None => lp_file_name,
+    };
+    let handle = orig_fn(target, access, share, sec, disp, flags, tmpl);
+    if let Some(rain) = spray {
+        if mapped.is_some() && handle as isize != -1 && !handle.is_null() {
+            surface_hud::puddles::spray_file(rain);
+        }
+    }
+    handle
 }
 
 type MenuAddItemFn = unsafe extern "fastcall" fn(usize, usize, u32, *const c_char, u32, u32, *const c_char) -> u8;
@@ -1148,7 +1338,12 @@ unsafe fn add_spinner_row(
 }
 
 unsafe fn init_static_option_tables() {
-    OPTS_DIRECTION = [OPT_DIR_0.as_ptr() as *const c_char, OPT_DIR_1.as_ptr() as *const c_char];
+    OPTS_DIRECTION = [
+        OPT_DIR_0.as_ptr() as *const c_char,
+        OPT_DIR_1.as_ptr() as *const c_char,
+        OPT_DIR_2.as_ptr() as *const c_char,
+        OPT_DIR_3.as_ptr() as *const c_char,
+    ];
     OPTS_AI_SKILL = [
         OPT_AI_0.as_ptr() as *const c_char,
         OPT_AI_1.as_ptr() as *const c_char,
@@ -1181,7 +1376,6 @@ unsafe fn init_static_option_tables() {
         OPT_CC_8.as_ptr() as *const c_char,
         OPT_CC_9.as_ptr() as *const c_char,
         OPT_CC_10.as_ptr() as *const c_char,
-        OPT_CC_11.as_ptr() as *const c_char,
     ];
     OPTS_TEAM_COUNT = [
         OPT_TC_0.as_ptr() as *const c_char,
@@ -1212,9 +1406,46 @@ unsafe fn init_static_option_tables() {
         OPT_UF_0.as_ptr() as *const c_char,
         OPT_UF_1.as_ptr() as *const c_char,
     ];
+    camera::init_options();
+    telemetry::init_options();
+    GRIP_OPTIONS=telemetry::OPTS_LAP_DELTA;
+    INFO_OPTIONS=telemetry::OPTS_LAP_DELTA;
 }
 
-// OPTIONS -> DISPLAY: inject UI SCALE & UI FILTER (Sharp/Smooth)
+/// Adds UI SCALE, UI FILTER and CAMERA FOV to a DISPLAY menu. `menu_slot` 0 = OPTIONS -> DISPLAY, 1 = in-race DISPLAY.
+unsafe fn inject_display_rows(menu: usize, menu_slot: usize) {
+    ensure_ini_loaded();
+    init_static_option_tables();
+    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
+    let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed);
+    let cf = camera::IN_GAME_CAM_FOV.load(Ordering::Relaxed);
+    let ld = telemetry::IN_GAME_LAP_DELTA.load(Ordering::Relaxed);
+
+    let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
+    let it_uf = add_spinner_row(menu, 204, LBL_UI_FILTER, HLP_UI_FILTER, ptr::addr_of!(OPTS_UI_FILTER) as *const *const c_char, 2, uf);
+    let it_cf = add_spinner_row(menu, 208, camera::LBL_CAM_FOV, camera::HLP_CAM_FOV, ptr::addr_of!(camera::OPTS_CAM_FOV) as *const *const c_char, camera::OPTION_COUNT, cf);
+    let it_ld = add_spinner_row(menu, 209, telemetry::LBL_LAP_DELTA, telemetry::HLP_LAP_DELTA, ptr::addr_of!(telemetry::OPTS_LAP_DELTA) as *const *const c_char, 2, ld);
+    let grip=surface_hud::HUD.load(Ordering::Relaxed);
+    let info=TRACK_INFO.load(Ordering::Relaxed);
+    let it_grip=add_spinner_row(menu,0x7f04,b"SURFACE HUD\0",b"Show road surface and grip percentage.\0",ptr::addr_of!(GRIP_OPTIONS).cast(),2,grip);
+    let it_info=add_spinner_row(menu,0x7f05,b"TRACK INFO\0",b"Show custom track, season, time and weather.\0",ptr::addr_of!(INFO_OPTIONS).cast(),2,info);
+    log_debug(&format!("[5Va] DISPLAY menu={menu_slot} surface={grip} info={info} rows={} installed={}",safe_read_u32(menu+0x18).unwrap_or(0),it_grip!=0 && it_info!=0));
+    for (k, (item, val)) in [(it_sc, sc), (it_uf, uf), (it_cf, cf), (it_grip,grip), (it_info,info), (it_ld, ld)].into_iter().enumerate() {
+        let slot = menu_slot * DISP_ROWS + k;
+        DISP_ITEMS[slot].store(item, Ordering::Relaxed);
+        DISP_LAST[slot].store(val, Ordering::Relaxed);
+    }
+    if menu_slot == 0 {
+        custom::add_row(menu);                              // CUSTOM TRACK (only in the options, see custom.rs)
+    }
+    log_debug(if menu_slot == 0 {
+        "[BSR Mod] Injected OPTIONS -> DISPLAY items: UI SCALE, UI FILTER, CAMERA FOV, LAP DELTA"
+    } else {
+        "[BSR Mod] Injected in-race DISPLAY items: UI SCALE, UI FILTER, CAMERA FOV, LAP DELTA"
+    });
+}
+
+// OPTIONS -> DISPLAY: inject UI SCALE, UI FILTER (Sharp/Smooth) and CAMERA FOV
 unsafe extern "fastcall" fn hook_disp_spacer(
     menu: usize,
     _edx: usize,
@@ -1224,19 +1455,67 @@ unsafe extern "fastcall" fn hook_disp_spacer(
     item_type: u32,
     help: *const c_char,
 ) -> u8 {
-    ensure_ini_loaded();
-    init_static_option_tables();
-    let sc = IN_GAME_UI_SCALE_IDX.load(Ordering::Relaxed);
-    let uf = IN_GAME_UI_FILTER.load(Ordering::Relaxed);
-
-    let it_sc = add_spinner_row(menu, 202, LBL_UI_SCALE, HLP_UI_SCALE, ptr::addr_of!(OPTS_UI_SCALE) as *const *const c_char, 5, sc);
-    let it_uf = add_spinner_row(menu, 204, LBL_UI_FILTER, HLP_UI_FILTER, ptr::addr_of!(OPTS_UI_FILTER) as *const *const c_char, 2, uf);
-    DISP_ITEM_SCALE.store(it_sc, Ordering::Relaxed);
-    DISP_ITEM_FILTER.store(it_uf, Ordering::Relaxed);
-    log_debug("[BSR Mod] Injected OPTIONS -> DISPLAY items: UI SCALE, UI FILTER");
-
+    inject_display_rows(menu, 0);
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+// In-race DISPLAY menu (type 0x24, opened from the pause menu): the same rows
+unsafe extern "fastcall" fn hook_race_disp_spacer(
+    menu: usize,
+    _edx: usize,
+    id: u32,
+    label: *const c_char,
+    flags: u32,
+    item_type: u32,
+    help: *const c_char,
+) -> u8 {
+    inject_display_rows(menu, 1);
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+/// True when the stock pause menu already shows its own DISPLAY entry (it only does when the display supports a gamma
+/// ramp: byte at `[[GameApp + 0x28A8] + 0x1C0]`). Otherwise the entry is missing and this mod adds it.
+unsafe fn pause_menu_has_stock_display() -> bool {
+    let Some(app) = safe_read_u32(VA_APP_GLOBAL) else { return false };
+    let Some(obj) = safe_read_u32(app as usize + 0x28A8) else { return false };
+    let flag_addr = obj as usize + 0x1C0;
+    if flag_addr < 0x10000 || IsBadReadPtr(flag_addr as *const c_void, 1) != 0 {
+        return false;
+    }
+    *(flag_addr as *const u8) != 0
+}
+
+// Pause menu (OPTIONS in a race): the call that adds SOUND is followed by a DISPLAY entry that opens menu 0x24.
+unsafe extern "fastcall" fn hook_pause_after_sound(
+    menu: usize,
+    _edx: usize,
+    id: u32,
+    label: *const c_char,
+    flags: u32,
+    item_type: u32,
+    help: *const c_char,
+) -> u8 {
+    let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
+    let ret = add_fn(menu, 0, id, label, flags, item_type, help);
+    if pause_menu_has_stock_display() {
+        log_debug("[BSR Mod] Pause menu: stock DISPLAY entry is present, not adding another one");
+    } else {
+        let rows_before = *((menu + 0x18) as *const u32);
+        add_fn(
+            menu,
+            0,
+            0,
+            LBL_PAUSE_DISPLAY.as_ptr() as *const c_char,
+            MENU_TYPE_RACE_DISPLAY,
+            0,
+            HLP_PAUSE_DISPLAY.as_ptr() as *const c_char,
+        );
+        let rows_after = *((menu + 0x18) as *const u32);
+        log_debug(&format!("[BSR Mod] Pause menu: DISPLAY entry added under SOUND (rows {} -> {})", rows_before, rows_after));
+    }
+    ret
 }
 
 // Single Race: insert DIRECTION right below TRACK (before RACE LENGTH)
@@ -1250,9 +1529,10 @@ unsafe extern "fastcall" fn hook_sr_after_track(
     help: *const c_char,
 ) -> u8 {
     ensure_ini_loaded();
+    lab_track_list("QR");
     init_static_option_tables();
-    let rev = IN_GAME_REVERSE.load(Ordering::Relaxed);
-    let it_rev = add_spinner_row(menu, 200, LBL_DIRECTION, HLP_DIRECTION, ptr::addr_of!(OPTS_DIRECTION) as *const *const c_char, 2, rev);
+    let rev = direction_value();
+    let it_rev = add_spinner_row(menu, 200, LBL_DIRECTION, HLP_DIRECTION, ptr::addr_of!(OPTS_DIRECTION) as *const *const c_char, 4, rev);
     SR_ITEM_REVERSE.store(it_rev, Ordering::Relaxed);
 
     // RACE MODE sits right under DIRECTION (above RACE LENGTH, which it may replace with ELIM TIME).
@@ -1290,6 +1570,7 @@ unsafe extern "fastcall" fn hook_sr_after_opp(
     SR_ITEM_AI.store(it_ai, Ordering::Relaxed);
     SR_ITEM_START_POS.store(it_sp, Ordering::Relaxed);
     SR_ITEM_GHOST.store(it_gh, Ordering::Relaxed);
+    if id==9 && track_type::ready() {track_type::climate::insert(menu);}
     log_debug(&format!(
         "[BSR Mod] Injected QUICK RACE items: AI SKILL, START POS, GHOST MODE (ghost row {}); race mode row {} (under DIRECTION)",
         if it_gh != 0 { "ok" } else { "MISSING" },
@@ -1298,6 +1579,26 @@ unsafe extern "fastcall" fn hook_sr_after_opp(
 
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
     add_fn(menu, 0, id, label, flags, item_type, help)
+}
+
+unsafe fn lab_track_list(mode: &str) {
+    let Some(app) = safe_read_u32(VA_APP_GLOBAL).map(|p| p as usize) else {return};
+    let n = safe_read_u32(app+0x160).unwrap_or_default() as usize;
+    let mut keys = Vec::new();
+    for i in 0..n.min(20) {
+        let p = safe_read_u32(app+0x1c8+4*i).unwrap_or_default() as usize;
+        let mut key = Vec::new();
+        if p >= 0x10000 {
+            for offset in 0..24 {
+                let s = (p+offset) as *const u8;
+                if IsBadReadPtr(s.cast(),1)!=0 || *s==0 {break}
+                key.push(*s);
+            }
+        }
+        let weather = safe_read_u32(app+0x268+4*i).unwrap_or_default();
+        keys.push(format!("{i}={}({weather})",String::from_utf8_lossy(&key)));
+    }
+    log_debug(&format!("[5S4C] {mode} tracks={n} {}",keys.join(" ")));
 }
 
 // Time Trial: insert DIRECTION right below TRACK
@@ -1311,9 +1612,10 @@ unsafe extern "fastcall" fn hook_tt_after_track(
     help: *const c_char,
 ) -> u8 {
     ensure_ini_loaded();
+    lab_track_list("TT");
     init_static_option_tables();
-    let rev = IN_GAME_REVERSE.load(Ordering::Relaxed);
-    let it_rev = add_spinner_row(menu, 200, LBL_DIRECTION, HLP_DIRECTION, ptr::addr_of!(OPTS_DIRECTION) as *const *const c_char, 2, rev);
+    let rev = direction_value();
+    let it_rev = add_spinner_row(menu, 200, LBL_DIRECTION, HLP_DIRECTION, ptr::addr_of!(OPTS_DIRECTION) as *const *const c_char, 4, rev);
     TT_ITEM_REVERSE.store(it_rev, Ordering::Relaxed);
 
     let add_fn: MenuAddItemFn = std::mem::transmute(VA_MENU_ADD_ITEM);
@@ -1561,11 +1863,17 @@ unsafe extern "fastcall" fn hook_select_opponents(app: usize, _edx: usize, a1: u
     } else if mode == teams::MODE_TEAMS {
         restore = teams::prepare(app);
     }
+    let mut flags=Vec::new();
+    if mode==0 && bandit::expert() {
+        if let Some((r,mask))=classes::open_field_mask(app){ restore=Some(r);flags=mask; }
+    }
     if restore.is_none() {
         top_up_driver_pool(app);
     }
+    flags.extend(track_type::card::champ::mask(app, mode));
     let orig: SelectOppFn = std::mem::transmute(VA_SELECT_OPP);
     orig(app, 0, a1, a2);
+    for (ptr,flag) in flags {*(ptr as *mut u8)=flag;}
     if let Some(r) = restore {
         r.apply();
     }
@@ -1574,6 +1882,7 @@ unsafe extern "fastcall" fn hook_select_opponents(app: usize, _edx: usize, a1: u
 /// Hook on the single `GameApp::ShowRaceResults` call of `Race::Update` (0x453D77): TEAMS regroups the classification
 /// just before the results table is built.
 unsafe extern "fastcall" fn hook_show_results(app: usize, _edx: usize) {
+    track_type::card::champ::finish();
     if teams::active() {
         teams::on_show_results();
     }
@@ -1635,7 +1944,7 @@ unsafe fn park_car_underground(car: usize) {
             }
         }
     }
-    // 2. Call native Car::ResetToTransform (0x00404710 — exact function used by Podium @ 0x45735D!):
+    // 2. Call native Car::ResetToTransform (0x00404710 Ă˘â‚¬â€ť exact function used by Podium @ 0x45735D!):
     //    Re-initializes internal bamms state (vtable+0x60) to (-5000,-200,-5000) with zero velocity,
     //    updates [Car+0xE0..0xE8] (minimap GetPos), and syncs all 6 3D nodes (+0x1C, +0x20..+0x2C, +0x40)
     //    at their real world-position offset (+0x58..+0x60)!
@@ -1674,7 +1983,7 @@ unsafe fn hide_eliminated_car(race: usize, car: usize) {
 }
 
 /// True if `phys` is already registered in CollisionWorld's body array
-/// (`[cw + 8]` = body count, `[cw + 0xC + i*4]` = `CarPhysics*` — see CollisionWorld::AddBody @ 0x482A73).
+/// (`[cw + 8]` = body count, `[cw + 0xC + i*4]` = `CarPhysics*` Ă˘â‚¬â€ť see CollisionWorld::AddBody @ 0x482A73).
 unsafe fn coll_world_has_body(cw: usize, phys: usize) -> bool {
     let Some(count) = safe_read_u32(cw + 0x08) else { return false };
     for i in 0..(count as usize).min(0x28) {
@@ -1769,6 +2078,8 @@ unsafe extern "fastcall" fn hook_cp_update_pos(cp_mgr: usize, _edx: usize, dt: f
     diag::enter(diag::H_CP_UPDATE);
     let orig: CpUpdatePosFn = std::mem::transmute(VA_CP_UPDATE_POS);
     orig(cp_mgr, 0, dt);
+    track_type::card::champ::clock(cp_mgr);
+    trace6::frame(cp_mgr);
 
     if sectors::active() {
         sectors::after_update_positions(cp_mgr);
@@ -2148,12 +2459,18 @@ unsafe fn tick_lap_telemetry(race: usize) {
     let p1_obj = PLAYER1_OBJ.load(Ordering::Relaxed);
     let tier = IN_GAME_AI_TIER.load(Ordering::Relaxed);
 
+    pace::frame(elapsed,count);
+    records::clock(elapsed);
+    track_type::card::champ::clock(cp_mgr);
+    trace6::frame(cp_mgr);
+    spawn_log::sample(cp_mgr,elapsed);
     let lock = LAP_TELEM.get_or_init(|| {
         Mutex::new(LapTelemetry { race: 0, last_elapsed: 0.0, cars: HashMap::new() })
     });
     let Ok(mut st) = lock.lock() else { return };
     let mut lines: Vec<String> = Vec::new();
     if st.race != race || elapsed + 1.0 < st.last_elapsed {
+        events::race();
         st.race = race;
         st.cars.clear();
         let slot = tier.clamp(0, 4) as usize;
@@ -2195,6 +2512,7 @@ unsafe fn tick_lap_telemetry(race: usize) {
                 let best = if rec.3 < f32::MAX { rec.3 } else { -1.0 };
                 let car = safe_read_u32(entry).unwrap_or(0) as usize;
                 let pl = if car >= 0x10000 { safe_read_u32(car + 0x0C).unwrap_or(0) as usize } else { 0 };
+                track_type::card::champ::pass(race,pl,laps,elapsed);
                 let is_player = p1_obj != 0 && pl == p1_obj;
                 lines.push(format!(
                     "[Lap] car={} player={} laps={}->{} lap_time={:.3} best={:.3} clock={:.3} first={} tier={}",
@@ -2232,14 +2550,23 @@ unsafe extern "fastcall" fn hook_cp_event(app: usize, _edx: usize, ev: u32, play
             if let Some(cp) = safe_read_u32(race as usize + 0x6FC) {
                 if cp >= 0x10000 {
                     t = safe_read_f32(cp as usize + 0x04).unwrap_or(-1.0);
+                    if t.is_finite() && t >= 0. && player >= 0x10000 {
+                        trace6::gate(player,ev,val);
+                        records::checkpoint(race as usize,cp as usize,player,ev,val,t);
+                    }
                 }
             }
         }
     }
+    if t >= 0.0 {
+        telemetry::on_event(ev, player, val, t);
+    }
     if sectors::active() && t >= 0.0 {
         sectors::on_event(ev, player, val, t);
     }
-    if CPEV_LOGGED.fetch_add(1, Ordering::Relaxed) < 4000 {
+    if !events::trace() {
+        events::checkpoint(t, ev, val);
+    } else if CPEV_LOGGED.fetch_add(1, Ordering::Relaxed) < 4000 {
         let p1 = PLAYER1_OBJ.load(Ordering::Relaxed);
         log_debug(&format!(
             "[CpEvent] t={:.3} type={} player={} p1={} idx={}",
@@ -2265,8 +2592,11 @@ unsafe fn site_calls(site: usize, target: usize) -> bool {
 
 unsafe extern "fastcall" fn hook_hud_draw(hud: usize, _edx: usize, a1: usize, a2: usize) {
     diag::enter(diag::H_HUD_DRAW);
+    pace::group_hud();
     if let Some(race_u32) = safe_read_u32(0x004E_9804) {
         if race_u32 >= 0x10000 {
+            camera::tick();
+            telemetry::tick(race_u32 as usize);
             tick_lap_telemetry(race_u32 as usize);
         }
     }
@@ -2367,6 +2697,7 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
     };
     let target = target.min(entries.len());
     entries.insert(target, (race, player, mode));
+    let target=track_type::card::champ::arrange(&mut entries,player).unwrap_or(target);
 
     let label = ["BACK", "MIDDLE", "FRONT", "RANDOM"][sp_mode as usize];
     let rmod_lbl = match IN_GAME_RACE_MOD.load(Ordering::Relaxed) {
@@ -2388,12 +2719,33 @@ unsafe extern "fastcall" fn hook_qr_flush_player(
 
     let add_car: RaceAddCarFn = std::mem::transmute(VA_RACE_ADD_CAR);
     let mut last_ret = 1u8;
+    bandit::ai::reset();
+    let custom_grid=bandit::grid_pending(race);
+    let open=safe_read_u32(VA_APP_GLOBAL).and_then(|a|read_setup(a as usize)).is_some_and(|s|s.race_type!=0);
+    let mixed=bandit::mixed_grid(custom_grid,teams::active(),classes::active(),open);
+    log_debug(&format!("[8D2a] mode={} open={open} custom={custom_grid} mixed={mixed}",IN_GAME_RACE_MOD.load(Ordering::Relaxed)));
+    if mixed {
+        let list:Vec<_>=ai_players.iter().map(|&p|safe_read_u32(p+0x24).unwrap_or(99)).collect();
+        log_debug(&format!("[8D2a] mixed classes={list:?}"));
+    }
+    // Vary the first guest even when CLASS allocates only one compatible rival.
+    let mut guest=if mixed { GetTickCount() as usize % 5 } else {0};
     for (r, p, m) in entries {
-        last_ret = add_car(r, 0, p, m);
+        last_ret = if bandit::enabled() && p==player {
+            bandit::add(r,p,m,1)
+        } else if custom_grid && safe_read_u32(p+0x24)==Some(3) {
+            guest+=1;
+            bandit::rival(r,p,m,if mixed{Some(guest)}else{None})
+        } else {add_car(r, 0, p, m)};
     }
 
     CURRENT_RACE_PTR.store(race, Ordering::Relaxed);
     PLAYER1_OBJ.store(player, Ordering::Relaxed);
+    track_type::card::champ::grid(race,player,&ai_players);
+    records::grid(race,player);
+    recovery::grid(race,player,&ai_players);
+    pace::grid(race,player,&ai_players);
+    surface_hud::opponents::grid(race,player,&ai_players);
     let p1_phys = resolve_player_phys(player);
     PLAYER1_PHYS.store(p1_phys, Ordering::Relaxed);
     PLAYER1_MODEL_DATA.store(0, Ordering::Relaxed);
@@ -2512,10 +2864,12 @@ unsafe extern "fastcall" fn hook_menu_calc_pos(
 ) {
     sync_menu_spinner_values();
     update_mode_rows(this);
+    track_type::tick(this);
     let orig_fn: MenuCalcPosFn = std::mem::transmute(VA_MENU_CALC_POS);
     let s = current_ui_scale();
     if s <= 1.01 {
         orig_fn(this, 0, out_x, out_y);
+        track_type::card::placed(this,out_x);
         return;
     }
     // Temporarily expose virtual (w/s, h/s) in Renderer+0x0C/+0x10 so Menu centers cleanly!
@@ -2542,6 +2896,7 @@ unsafe extern "fastcall" fn hook_menu_calc_pos(
         *((renderer + 0x0C) as *mut i32) = saved_w;
         *((renderer + 0x10) as *mut i32) = saved_h;
     }
+    track_type::card::placed(this,out_x);
 }
 
 type D3dDraw44Fn = unsafe extern "fastcall" fn(usize, usize, usize, i32, *const i32, *const i32);
@@ -2901,14 +3256,17 @@ unsafe fn draw_d3d_minimap_arrows(renderer: usize) {
     cars[..n_cars].sort_by_key(|c| c.4);
 
     let mut verts: Vec<D3dTlVertex> = Vec::with_capacity(n_cars * 12);
+    // MIRROR: the map is drawn mirrored, so the arrows move to the mirrored place and point the mirrored way.
+    let flip = mirror::map_flipped();
     for &(sx, sy, ang, role, _, ovr) in &cars[..n_cars] {
         let (stock_argb, base_r, _) = role_argb_and_radius(role);
         let argb = ovr.unwrap_or(stock_argb);
-        let cx = sx * ui_s;
+        let cx = mirror::map_flip_x(sx) * ui_s;
         let cy = screen_h - (sy + 3.0) * ui_s;
         let win_ang = -ang;
         let r = base_r * ui_s.powf(0.75);
-        push_chevron_tris(&mut verts, cx, cy, win_ang.cos(), win_ang.sin(), r, argb);
+        let cos_a = if flip { -win_ang.cos() } else { win_ang.cos() };
+        push_chevron_tris(&mut verts, cx, cy, cos_a, win_ang.sin(), r, argb);
     }
 
     let set_rs: D3dSetRenderStateFn = std::mem::transmute(*((vt + 0x50) as *const usize));
@@ -3015,6 +3373,22 @@ unsafe fn draw_race_mod_hud_banner(renderer: usize) {
     draw_txt(font_u32 as usize, 0, renderer, x, y, cmsg.as_ptr());
 }
 
+// Native ghost glyph left edge = centre - 2.5 virtual units (41B54F).
+fn mirrored_sprite_x(left: i32, flip: impl FnOnce(f32) -> f32) -> i32 {
+    (flip(left as f32 + 2.5) - 2.5).round() as i32
+}
+
+#[test]
+fn minimap_ghost_centre_matches_arrow() {
+    for left in [24, 84, 202, 355] {
+        let flip = |x: f32| 410.0 - x;
+        let ghost = mirrored_sprite_x(left, flip);
+        assert_eq!(ghost as f32 + 2.5, flip(left as f32 + 2.5));
+        assert_eq!(mirrored_sprite_x(ghost, flip), left);
+        assert_eq!(mirrored_sprite_x(left, |x| x), left);
+    }
+}
+
 unsafe extern "fastcall" fn hook_minimap_draw_sprites(
     font: usize,
     _edx: usize,
@@ -3025,18 +3399,42 @@ unsafe extern "fastcall" fn hook_minimap_draw_sprites(
     ys: *const i32,
 ) {
     diag::enter(diag::H_MINIMAP);
+    mirror::map_close();
     if count > 0 {
         let orig: FontDrawSpritesFn = std::mem::transmute(VA_FONT_DRAW_SPRITES);
-        orig(font, 0, renderer, chars, count, xs, ys);
-    } else {
-        // Arrows telemetry cave emitted 0 font sprites and published car positions/angles in BSS!
-        draw_d3d_minimap_arrows(renderer);
-        // Drawn once per frame (this branch), after the dots batch, so the ring markers land on top of the dots.
-        sectors::draw_panel(renderer);
-        classes::draw_panel(renderer);
-        teams::draw_panel(renderer);
-        livemenu::draw_panel(renderer);
+        let mut reflected = [0i32; 127];
+        let flip = mirror::map_flipped();
+        let positions = if flip && count as usize <= reflected.len() && !xs.is_null() {
+            for i in 0..count as usize {
+                reflected[i] = mirrored_sprite_x(xs.add(i).read_unaligned(), mirror::map_flip_x);
+            }
+            reflected.as_ptr()
+        } else {
+            xs
+        };
+        static FIRST_MIXED: AtomicBool = AtomicBool::new(true);
+        if FIRST_MIXED.load(Ordering::Relaxed) {
+            let arrows = safe_read_u32(MM_BSS_PUB_CNT).unwrap_or(0);
+            if arrows > 0 && FIRST_MIXED.swap(false, Ordering::Relaxed) {
+                log_debug(&format!("[MirrorMap] sprites={count} arrows={arrows} flip={flip}"));
+            }
+        }
+        orig(font, 0, renderer, chars, count, positions, ys);
     }
+    // A single call publishes both ghost sprites and independent car
+    // telemetry. Always paint the arrows on top and update the HUD once.
+    surface_hud::draw(renderer);
+    draw_d3d_minimap_arrows(renderer);
+    sectors::draw_panel(renderer);
+    classes::draw_panel(renderer);
+    teams::draw_panel(renderer);
+    telemetry::draw_panel(renderer);
+    arcade::draw_hud(renderer);
+    mirror::frame(renderer);
+    freecam::frame(renderer);
+    diagrec::tick();
+    if TRACK_INFO.load(Ordering::Relaxed)!=0 {track_type::card::footer(renderer);}
+    livemenu::draw_panel(renderer);
     draw_race_mod_hud_banner(renderer);
 }
 
@@ -3054,9 +3452,11 @@ unsafe extern "fastcall" fn hook_minimap_draw_map(
 ) {
     if let Some(size) = safe_read_u32(this) {
         sectors::note_minimap(size as usize, origin_x, origin_y);
+        mirror::map_begin(size as usize, origin_x, origin_y, renderer);
     }
     let orig: MinimapDrawMapFn = std::mem::transmute(VA_MINIMAP_DRAW_MAP);
     orig(this, 0, dt, renderer, origin_x, origin_y, player);
+    mirror::map_end();
 }
 
 unsafe fn patch_rel32(site: usize, opcode: u8, target: usize) {
@@ -3065,7 +3465,7 @@ unsafe fn patch_rel32(site: usize, opcode: u8, target: usize) {
         let p = site as *mut u8;
         *p = opcode;
         let rel = (target as isize).wrapping_sub((site + 5) as isize) as i32;
-        *((site + 1) as *mut i32) = rel;
+        ptr::write_unaligned((site + 1) as *mut i32, rel);
         VirtualProtect(site as *mut c_void, 5, old, &mut old);
     }
 }
@@ -3086,13 +3486,100 @@ unsafe extern "system" fn bsr_veh_filter(ep: *const ExceptionPointers) -> i32 {
         let er = (*ep).exception_record;
         if !er.is_null() {
             let code = (*er).exception_code;
-            // Log fatal hardware crashes only (ignore C++ / debugger exceptions)
+            // First chance only. Another handler may still recover.
             if matches!(code, 0xC000_0005 | 0xC000_0094 | 0xC000_0090 | 0xC000_008E | 0xC000_001D | 0xC000_00FD) {
-                bsr_crash_filter(ep);
+                events::exception(ep, false);
             }
         }
     }
     0 // EXCEPTION_CONTINUE_SEARCH
+}
+
+// OQ-17: the profile may contain a CLASSES/TEAMS index in stock RACE TYPE.
+// The engine reads the label at 0x419184 before the position hook swaps tables.
+// Intercept only the Quick Race layout pass, after the stock row calculation.
+fn stock_index(index: i32, count: i32) -> i32 {
+    if (0..count).contains(&index) { index } else { 0 }
+}
+
+unsafe extern "fastcall" fn hook_quick_row(menu: usize, edx: usize, index: usize, hidden: usize, count: usize) -> i32 {
+    if track_type::ready() { track_type::layout(menu,index); }
+    let orig: unsafe extern "fastcall" fn(usize, usize, usize, usize, usize) -> i32 = std::mem::transmute(0x4181C0usize);
+    let result = orig(menu, edx, index, hidden, count);
+    if menu == RL_MENU.load(Ordering::Relaxed) && index < count && index < 20 {
+        let row = *((menu + 0x1C + 4 * index) as *const usize);
+        if row < 0x10000 { return result; }
+        let id = *(row as *const u32);
+        if id == 7 || id == 1 {
+            let val = *((row + 0x10) as *const usize);
+            if val < 0x10000 || IsBadReadPtr(val as *const c_void, 0x34) != 0 {
+                return result;
+            }
+            let idx = *((val + 0x28) as *const i32);
+            let n = *((val + 0x2C) as *const i32);
+            if n > 0 {
+                let opts = *((val + 0x30) as *const usize);
+                let app = *(0x004E_827Cusize as *const usize);
+                let stock = app >= 0x10000 && opts == app + if id == 7 { 0x284C } else { 0x2858 };
+                // On re-entry the engine may copy a stock selection into an
+                // already swapped row. Keep the mod choice independent of it.
+                let wanted = if opts == ptr::addr_of!(OPTS_CLASS_COUNT) as usize {
+                    IN_GAME_CLASS_COUNT.load(Ordering::Relaxed)
+                } else if opts == ptr::addr_of!(OPTS_TEAM_COUNT) as usize {
+                    IN_GAME_TEAM_COUNT.load(Ordering::Relaxed)
+                } else if opts == ptr::addr_of!(OPTS_ELIM_TIME) as usize {
+                    IN_GAME_ELIM_TIME.load(Ordering::Relaxed)
+                } else {
+                    idx
+                };
+                let safe = stock_index(wanted, n);
+                if safe != idx {
+                    *((val + 0x28) as *mut i32) = safe;
+                    if stock {
+                        if id == 7 {
+                            restore_setup_race_type(safe);
+                        } else {
+                            restore_setup_race_length(safe);
+                        }
+                    }
+                    log_debug(&format!("[Q17] Quick Race id={id} index={idx} count={n} stock={stock} -> {safe}"));
+                }
+            }
+        }
+    }
+    result
+}
+
+// Config load, launcher dialog, test AL, branch to normal device validation.
+const START_SEQUENCE: [u8; 14] = [
+    0xe8,0x1a,0xf9,0x02,0x00, 0xe8,0x55,0xfe,0xff,0xff, 0x84,0xc0,0x75,0x11
+];
+
+fn direct_play_allowed(code: &[u8], requested: bool, configured: bool) -> bool {
+    requested && configured && code == START_SEQUENCE
+}
+
+extern "C" fn direct_play() -> u8 {
+    log_debug("[9B.1] direct play - native launcher skipped");
+    1
+}
+
+unsafe fn install_direct_play() {
+    let code = std::slice::from_raw_parts(0x417721 as *const u8, START_SEQUENCE.len());
+    if direct_play_allowed(code, std::path::Path::new("Jobs/9b1.direct").is_file(),
+                           std::path::Path::new("Config.ini").is_file()) {
+        patch_rel32(0x417726, 0xe8, direct_play as *const () as usize);
+    }
+}
+
+#[test]
+fn direct_play_9b1() {
+    assert!(direct_play_allowed(&START_SEQUENCE, true, true));
+    assert!(!direct_play_allowed(&START_SEQUENCE, false, true));
+    assert!(!direct_play_allowed(&START_SEQUENCE, true, false));
+    let mut other = START_SEQUENCE;
+    other[6] ^= 1;
+    assert!(!direct_play_allowed(&other, true, true));
 }
 
 unsafe fn install_early_hooks() {
@@ -3107,8 +3594,18 @@ unsafe fn install_early_hooks() {
     let orig_cf = patch_ptr(VA_IAT_CREATE_FILE_A, hook_create_file_a as *const () as usize);
     ORIG_CREATE_FILE_A.store(orig_cf, Ordering::Relaxed);
 
+    if track_type::ready() { track_type::install(); recovery::install(); bandit::install(); install_direct_play(); }
+    if site_calls(0x419023, 0x4181C0) {
+        patch_rel32(0x419023, 0xE8, hook_quick_row as *const () as usize);
+    }
     // 2. Native menu injection hooks (OPTIONS->DISPLAY + QUICK RACE + TIME TRIAL)
     patch_rel32(VA_DISP_SPACER_CALL, 0xE8, hook_disp_spacer as *const () as usize);
+    if site_calls(VA_RACE_DISP_SPACER_CALL, VA_MENU_ADD_ITEM) {
+        patch_rel32(VA_RACE_DISP_SPACER_CALL, 0xE8, hook_race_disp_spacer as *const () as usize);
+    }
+    if site_calls(VA_PAUSE_SOUND_CALL, VA_MENU_ADD_ITEM) {
+        patch_rel32(VA_PAUSE_SOUND_CALL, 0xE8, hook_pause_after_sound as *const () as usize);
+    }
     patch_rel32(VA_SR_AFTER_TRACK, 0xE8, hook_sr_after_track as *const () as usize);
     patch_rel32(VA_SR_AFTER_OPP, 0xE8, hook_sr_after_opp as *const () as usize);
     patch_rel32(VA_TT_AFTER_TRACK, 0xE8, hook_tt_after_track as *const () as usize);
@@ -3146,6 +3643,8 @@ unsafe fn install_early_hooks() {
     if site_calls(VA_CALL_MINIMAP_DRAW_MAP, VA_MINIMAP_DRAW_MAP) {
         patch_rel32(VA_CALL_MINIMAP_DRAW_MAP, 0xE8, hook_minimap_draw_map as *const () as usize);
     }
+    camera::install();
+    freecam::install();
     patch_rel32(VA_CALL_MENU_POS_1, 0xE8, hook_menu_calc_pos as *const () as usize);
     patch_rel32(VA_CALL_MENU_POS_2, 0xE8, hook_menu_calc_pos as *const () as usize);
 
@@ -3156,29 +3655,32 @@ unsafe fn install_early_hooks() {
     ORIG_D3D_4C.store(o4c, Ordering::Relaxed);
     ORIG_D3D_50.store(o50, Ordering::Relaxed);
 
-    // 4. Vectored Exception Handler so every crash is captured in bsr_debug.log
+    // 4. Capture first-chance faults, including early menu failures.
     AddVectoredExceptionHandler(1, Some(bsr_veh_filter));
+    SetUnhandledExceptionFilter(Some(bsr_crash_filter));
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn DllMain(_hinst: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == 1 {
         // DLL_PROCESS_ATTACH: install lightweight memory hooks before WinMain / InitMenus!
+        events::attach(_hinst);
+        events::start();
         install_early_hooks();
     } else if reason == 0 {
-        // DLL_PROCESS_DETACH: the process is ending. A silent game exit after a race start shows up in bsr_debug.log as
-        // this line (the game, or its Fortran physics library, called exit); a hard kill leaves no line at all.
+        // Detach is evidence of process teardown, not proof of a clean exit.
         if _reserved.is_null() {
             log_debug("[BSR Mod] DLL_PROCESS_DETACH (FreeLibrary)");
         } else {
             // Process exit: other threads are already gone, so do not touch the heap here (diag uses none).
+            events::exit();
             diag::on_process_exit();
         }
     }
     1
 }
 
-const MENU_ITEMS: usize = 10;
+const MENU_ITEMS: usize = 15;
 
 #[derive(Clone, Copy)]
 struct ModConfig {
@@ -3191,8 +3693,10 @@ struct ModConfig {
     rear_grip: f64,       // 5: 0.15 .. 2.50
     steer_mul: f64,       // 6: 0.5 .. 2.5
     brake_mul: f64,       // 7: 0.5 .. 4.0
-    // 8: Preset Drift
-    // 9: Reset All Stock
+    // 8: CAMERA FOV (not part of this struct: a saved display setting, see `camera.rs` and `livemenu::ROW_FOV`)
+    // 9: Preset Drift
+    // 10: Reset physics to stock
+    // 11: FREE CAMERA (on or off, see `freecam.rs` and `livemenu::ROW_FREECAM`)
 }
 
 impl Default for ModConfig {
@@ -3214,6 +3718,9 @@ impl Default for ModConfig {
 static CONFIG: OnceLock<Mutex<ModConfig>> = OnceLock::new();
 
 fn cfg_lock() -> &'static Mutex<ModConfig> {
+    bandit::menu_config().unwrap_or_else(stock_config)
+}
+fn stock_config() -> &'static Mutex<ModConfig> {
     CONFIG.get_or_init(|| Mutex::new(ModConfig::default()))
 }
 
@@ -3238,6 +3745,7 @@ struct CarBaseline {
 static BASELINES: OnceLock<Mutex<HashMap<usize, CarBaseline>>> = OnceLock::new();
 
 fn log_msg(msg: &str) {
+    events::log(&format!("[BSR ModMenu] {}", msg));
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
@@ -3248,13 +3756,7 @@ fn log_msg(msg: &str) {
 }
 
 fn log_debug(msg: &str) {
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("bsr_debug.log")
-    {
-        let _ = writeln!(f, "{}", msg);
-    }
+    events::log(msg);
 }
 
 unsafe fn safe_read_u32(addr: usize) -> Option<u32> {
@@ -3274,39 +3776,7 @@ unsafe fn safe_read_f32(addr: usize) -> Option<f32> {
 }
 
 unsafe extern "system" fn bsr_crash_filter(ep: *const ExceptionPointers) -> i32 {
-    if !ep.is_null() && IsBadReadPtr(ep as *const c_void, std::mem::size_of::<ExceptionPointers>()) == 0 {
-        let er = (*ep).exception_record;
-        let ctx = (*ep).context_record;
-        if !er.is_null() && IsBadReadPtr(er as *const c_void, std::mem::size_of::<ExceptionRecord>()) == 0 {
-            log_debug("==========================================================");
-            log_debug(&format!(
-                "[CRASH DETECTED] Code=0x{:08X}  Address=0x{:08X} (offset +0x{:06X})",
-                (*er).exception_code,
-                (*er).exception_address as usize,
-                ((*er).exception_address as usize).wrapping_sub(0x00400000)
-            ));
-        }
-        if !ctx.is_null() && IsBadReadPtr(ctx as *const c_void, 0xCC) == 0 {
-            let r = |off: usize| *(ctx.add(off) as *const u32);
-            log_debug(&format!(
-                "  EIP=0x{:08X} ESP=0x{:08X} EBP=0x{:08X} EAX=0x{:08X}",
-                r(0xB8), r(0xC4), r(0xB4), r(0xB0)
-            ));
-            log_debug(&format!(
-                "  EBX=0x{:08X} ECX=0x{:08X} EDX=0x{:08X} ESI=0x{:08X} EDI=0x{:08X}",
-                r(0xA4), r(0xAC), r(0xA8), r(0xA0), r(0x9C)
-            ));
-            let esp = r(0xC4) as usize;
-            if IsBadReadPtr(esp as *const c_void, 32) == 0 {
-                let st = std::slice::from_raw_parts(esp as *const u32, 8);
-                log_debug(&format!(
-                    "  Stack[0..8]: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
-                    st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]
-                ));
-            }
-        }
-        log_debug("==========================================================");
-    }
+    events::exception(ep, true);
     0 // EXCEPTION_CONTINUE_SEARCH
 }
 
@@ -3401,6 +3871,7 @@ fn orig() -> &'static OrigFns {
         log_msg("Loaded bamms_orig.dll! Press Insert to open Numpad Mod Menu.");
         SetUnhandledExceptionFilter(Some(bsr_crash_filter));
         log_debug("=== BSR Mod Suite Runtime v1.0 initialized ===");
+        sqrt_guard::init(h as usize);
         install_early_hooks();
         ensure_ini_loaded();
         livemenu::start_input_thread();
@@ -3458,7 +3929,7 @@ fn activate_selected(c: &mut ModConfig) {
         5 => c.rear_grip = 1.0,
         6 => c.steer_mul = 1.0,
         7 => c.brake_mul = 1.0,
-        8 => {
+        9 => {
             // Drift preset: RWD, high front bite, loose rear, deep steering, extra torque
             c.torque_mul = 1.8;
             c.rpm_mul = 1.4;
@@ -3469,7 +3940,7 @@ fn activate_selected(c: &mut ModConfig) {
             c.brake_mul = 1.5;
             log_msg("Activated DRIFT preset");
         }
-        9 => {
+        10 => {
             let sel = c.selected;
             *c = ModConfig::default();
             c.selected = sel;
@@ -3479,9 +3950,9 @@ fn activate_selected(c: &mut ModConfig) {
     }
 }
 
-unsafe fn apply_live_mods(model_data_ptr: usize) {
+unsafe fn apply_live_mods(model_data_ptr: usize) -> Option<bandit::drive::Command> {
     if model_data_ptr < 0x10000 {
-        return;
+        return None;
     }
     let data = model_data_ptr as *mut f64;
     let map_lock = BASELINES.get_or_init(|| Mutex::new(HashMap::new()));
@@ -3492,7 +3963,7 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
         } else {
             let gz = *data.add(IDX_CGRAV_Z);
             if !(gz > 0.1 && gz < 100.0) {
-                return;
+                return None;
             }
             let b = CarBaseline {
                 tc_mx: *data.add(IDX_ENG_TC_MX),
@@ -3528,7 +3999,10 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
             }
         }
     }
-    let is_player = if p1_phys != 0 && cur_phys != 0 {
+    let solo = if surface::grip_enabled() { diagrec::solo_player() } else { None };
+    let is_player = if solo.is_some() {
+        true
+    } else if p1_phys != 0 && cur_phys != 0 {
         if cur_phys == p1_phys {
             if PLAYER1_MODEL_DATA.swap(model_data_ptr, Ordering::Relaxed) != model_data_ptr {
                 log_debug(&format!(
@@ -3545,6 +4019,15 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
         (p1_md == 0) || (model_data_ptr == p1_md)
     };
 
+    // 0. Free camera: the player's car is parked (no engine, strong brakes), so the keys that fly the camera do not drive it.
+    if is_player && freecam::is_active() {
+        *data.add(IDX_ENG_TC_MX) = 0.0;
+        *data.add(IDX_ENG_TC_RT) = 0.0;
+        *data.add(IDX_ENG_RP_MX) = 100.0;
+        *data.add(IDX_ENG_RP_RT) = 100.0;
+        *data.add(IDX_BRAKE_MAX) = base.brake_max * 3.0;
+        return None;
+    }
     // 1. Eliminator mode: if Player1 was eliminated, cut Player1's engine & apply drag!
     if is_player && IN_GAME_RACE_MOD.load(Ordering::Relaxed) == 2 {
         if let Some(lock) = ELIM_STATE.get() {
@@ -3555,7 +4038,7 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
                     *data.add(IDX_ENG_RP_MX) = 100.0;
                     *data.add(IDX_ENG_RP_RT) = 100.0;
                     *data.add(IDX_BRAKE_MAX) = base.brake_max * 3.0;
-                    return;
+                    return None;
                 }
             }
         }
@@ -3564,6 +4047,7 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
         // 3. Real physical AI Skill boost (distinguishes AI cars from Player1!)
         let tier = IN_GAME_AI_TIER.load(Ordering::Relaxed).clamp(0, 4) as usize;
         let (ai_torque, ai_grip) = ai_phys_mul(tier);
+        let ai_grip = ai_grip * roads::high(cur_phys);
 
         // One diagnostic line per AI physics block and race (the set is cleared in bamms_InitializeData):
         // proves the multipliers are written into the model data, by reading the values back after the write.
@@ -3611,14 +4095,15 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
                 *data.add(IDX_MUL900)
             ));
         }
-        return;
+        return None;
     }
 
     // 4. Player1 Live Mod Menu (Insert) settings
-    let c = *cfg_lock().lock().unwrap();
+    let c = *bandit::player_config(cur_phys).unwrap_or_else(stock_config).lock().unwrap();
 
-    let tc = base.tc_mx * c.torque_mul;
-    let rp = base.rp_mx * c.rpm_mul;
+    let (arc_tq, arc_rpm) = arcade::multipliers();
+    let tc = base.tc_mx * c.torque_mul * arc_tq;
+    let rp = base.rp_mx * c.rpm_mul * arc_rpm;
     *data.add(IDX_ENG_TC_MX) = tc;
     *data.add(IDX_ENG_TC_RT) = tc;
     *data.add(IDX_ENG_RP_MX) = rp;
@@ -3641,8 +4126,12 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
     *data.add(IDX_AST_MAX) = base.ast_max * c.steer_mul;
 
     // Separate Front (900 / wheels 2100,2200) and Rear (950 / wheels 2300,2400) grip!
-    let fg = c.front_grip;
-    let rg = c.rear_grip;
+    let sample = if surface::grip_enabled() {
+        surface::sample(solo,PLAYER1_MODEL_DATA.load(Ordering::Relaxed)==model_data_ptr)
+    } else { None };
+    let road = sample.as_ref().map_or(1.,|s| s.pct as f64/100.);
+    let fg = c.front_grip * road;
+    let rg = c.rear_grip * road;
     *data.add(IDX_MUL900) = base.mul900 * fg;
     *data.add(IDX_MUH900) = base.muh900 * fg;
     *data.add(IDX_MUN_2100) = base.mun2100 * fg;
@@ -3656,13 +4145,20 @@ unsafe fn apply_live_mods(model_data_ptr: usize) {
     *data.add(IDX_MUN_2400) = base.mun2300 * rg;
     *data.add(IDX_MURD_2300) = rg;
     *data.add(IDX_MURD_2400) = rg;
+    let drive=bandit::apply(cur_phys,data,fg,rg,base.brake_max);
+    if let Some(s) = sample {
+        let front = std::ptr::read_volatile(data.add(IDX_MURD_2100));
+        let rear = std::ptr::read_volatile(data.add(IDX_MURD_2300));
+        surface::applied(s,front,rear,front==fg && rear==rg);
+    }
+    drive
 }
 
 // --- Exported C Functions (@1 .. @10) ---
 
 #[no_mangle]
 pub unsafe extern "C" fn bamms_SetEarthDataFunction(a1: usize) -> c_int {
-    (orig().set_earth_data)(a1)
+    (orig().set_earth_data)(roads::register(a1))
 }
 
 #[no_mangle]
@@ -3721,10 +4217,12 @@ unsafe fn apply_ai_mid_mods(model_data: usize) {
             if !(cur > 0.05 && cur < 3.0 && rpm > 3000.0 && rpm < 30000.0) {
                 return;
             }
-            log_debug(&format!(
-                "[AI Mid] data=0x{:08X} slot={} baseline torque={:.4} rpm={:.0} -> x{:.2} = {:.4}",
-                model_data, slot, cur, rpm, torque_mul, cur * torque_mul
-            ));
+            if events::trace() {
+                log_debug(&format!(
+                    "[AI Mid] data=0x{:08X} slot={} baseline torque={:.4} rpm={:.0} -> x{:.2} = {:.4}",
+                    model_data, slot, cur, rpm, torque_mul, cur * torque_mul
+                ));
+            }
             cur
         }
     };
@@ -3764,6 +4262,17 @@ unsafe fn log_call_model_once(model_id: usize, model_data: usize) {
     ));
 }
 
+/// Bridges and other roads above roads need the engine's height-aware ground query. The engine uses it only when the value at 0x4E97F4
+/// (a copy of the field at Race+4, written when a race is loaded) is 6 or more; below that it takes the first triangle under the point
+/// whatever its height (static analysis, TD-38). The marker file `bamms_ground3d.txt` in the game folder (made by the track editor for a track
+/// with crossings) makes the mod keep that value at 7. Nothing else reads the value.
+unsafe fn force_ground3d() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if *ON.get_or_init(|| std::path::Path::new("bamms_ground3d.txt").exists()) || custom::ground3d() {
+        ptr::write_volatile(0x004E_97F4usize as *mut u32, 7);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bamms_CallModel(
     model_id: usize,
@@ -3776,13 +4285,43 @@ pub unsafe extern "C" fn bamms_CallModel(
 ) -> c_int {
     diag::enter(diag::H_CALL_MODEL);
     log_call_model_once(model_id, model_data);
+    force_ground3d();
+    let mut drive=None;
     if model_id == 2 {
         maybe_log_race_diagnostics();
-        apply_live_mods(model_data);
+        drive=apply_live_mods(model_data);
     } else if model_id == 1 {
         apply_ai_mid_mods(model_data);
     }
-    (orig().call_model)(model_id, a2, a3, a4, a5, model_data, a7)
+    let recording = diagrec::before(model_id, a3, model_data);
+    let raw6 = trace6::inputs(model_id,model_data);
+    let pre6f = trace6f::before(model_id,model_data);
+    let steer = mirror::steer_begin(model_id, model_data);
+    let road = if model_id==1 { roads::begin(model_data) } else { None };
+    let controls=pace::begin(model_id,model_data,road.as_ref().and_then(|r|r.driver),
+        road.as_ref().and_then(|r|r.custom.as_ref()).map_or(1.,|s|s.planning));
+    if let Some(raw)=raw6 { trace6::solver(model_id,model_data,raw); }
+    let pair6f=pre6f.map(|sample|{let input=sample.applied(model_data);(sample,input)});
+    let shadow=bandit::observer::before(model_id,model_data,a3,a4,a5);
+    let pedals=drive.filter(|_|controls.is_none()).map(|cmd|bandit::drive::swap(model_data,cmd));
+    let math_before = sqrt_guard::counts();
+    let result = (orig().call_model)(model_id, a2, a3, a4, a5, model_data, a7);
+    if let Some(old)=pedals {bandit::drive::restore(model_data,old);}
+    if let Some(probe)=shadow {probe.after();}
+    let math_after = sqrt_guard::counts();
+    if let Some((sample,input))=pair6f {sample.finish(model_data,input,controls.is_some(),road.as_ref().is_some_and(|r|r.driver.is_some()));}
+    if math_after != math_before && math_before.0.max(math_before.1) < 128 {
+        let car = road.as_ref().and_then(|r| r.driver);
+        log_debug(&format!("[6B] math sqrt/atan2={math_before:?}->{math_after:?} model={model_id} data={model_data:x} car={car:?} raw={raw6:?}"));
+    }
+    if let Some(saved)=controls {saved.restore();}
+    if let Some(change)=road {change.restore();}
+    let steered = steer.changed();
+    mirror::steer_end(steer);
+    if recording {
+        diagrec::after(model_data, steered);
+    }
+    result
 }
 
 #[no_mangle]
@@ -3803,4 +4342,39 @@ pub unsafe extern "C" fn bamms_GetNumberOfStates(a1: usize) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn bamms_GetNumberOfInertiaStates(a1: usize) -> c_int {
     (orig().get_num_inertia)(a1)
+}
+
+#[cfg(test)]
+#[test]
+fn display_switches(){
+    let root=std::path::PathBuf::from(std::env::var_os("BSR_E4_FIXTURE").unwrap()).with_extension("display");
+    std::fs::create_dir(&root).unwrap();
+    let old=std::env::current_dir().unwrap();
+    std::env::set_current_dir(&root).unwrap();
+    unsafe {
+        let mut rows=[[0u32;16];4];
+        for i in 0..4 {
+            let at=(i/2)*DISP_ROWS+3+i%2;
+            rows[i][10]=1;
+            rows[i][11]=2;
+            rows[i][12]=if i%2==0{ptr::addr_of!(GRIP_OPTIONS) as u32}else{ptr::addr_of!(INFO_OPTIONS) as u32};
+            DISP_ITEMS[at].store(rows[i].as_ptr() as usize,Ordering::Relaxed);
+            DISP_LAST[at].store(1,Ordering::Relaxed);
+        }
+        for (i,g,t) in [(0,0,1),(3,0,0),(2,1,0),(1,1,1)]{
+            rows[i][10]=0;
+            if g+t==2 || i==2{rows[i][10]=1;}
+            assert!(sync_display_rows());
+            for k in [0,2]{
+                assert_eq!(rows[k][10],g);assert_eq!(rows[k+1][10],t);
+            }
+            save_mod_ini();
+            let ini=std::fs::read_to_string("bsr_mod.ini").unwrap();
+            assert!(ini.lines().any(|a|a==format!("grip_hud={g}")));
+            assert!(ini.lines().any(|a|a==format!("track_info={t}")));
+            assert!(ini.contains("grip_dust=1"));
+        }
+        for ptr in &DISP_ITEMS{ptr.store(0,Ordering::Relaxed);}
+    }
+    std::env::set_current_dir(old).unwrap();
 }

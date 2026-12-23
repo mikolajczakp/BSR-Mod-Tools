@@ -15,7 +15,7 @@
 //! names come from a table captured earlier, so resolving an address takes no loader lock.
 
 use super::*;
-use std::cell::UnsafeCell;
+pub(crate) mod events;
 use std::fmt::{self, Write as FmtWrite};
 use std::sync::atomic::AtomicU32;
 use std::sync::TryLockError;
@@ -69,6 +69,7 @@ mod ffi {
         pub fn GetCurrentThreadId() -> u32;
         pub fn GetCurrentProcessId() -> u32;
         pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn ReadProcessMemory(process:*mut c_void, addr:*const c_void, out:*mut c_void, size:usize, read:*mut usize)->i32;
         pub fn OpenThread(access: u32, inherit: i32, tid: u32) -> *mut c_void;
         pub fn SuspendThread(h: *mut c_void) -> u32;
         pub fn ResumeThread(h: *mut c_void) -> u32;
@@ -110,6 +111,7 @@ pub(crate) const H_CP_UPDATE: u32 = 2;
 pub(crate) const H_CP_EVENT: u32 = 3;
 pub(crate) const H_HUD_DRAW: u32 = 4;
 pub(crate) const H_MINIMAP: u32 = 5;
+pub(crate) const H_CAMERA: u32 = 6;
 
 static LAST_ENTER_ID: AtomicU32 = AtomicU32::new(0);
 static LAST_ENTER_TICK: AtomicU32 = AtomicU32::new(0);
@@ -122,6 +124,7 @@ fn hook_name(id: u32) -> &'static str {
         H_CP_EVENT => "hook_cp_event",
         H_HUD_DRAW => "hook_hud_draw",
         H_MINIMAP => "hook_minimap_draw_sprites",
+        H_CAMERA => "camera::hook_set_fov",
         _ => "none",
     }
 }
@@ -190,20 +193,17 @@ macro_rules! out {
 struct ModEntry {
     base: usize,
     size: usize,
-    name: [u8; 20],
+    name: [u8; 64],
     len: usize,
 }
 
 const MAX_MODS: usize = 160;
 
-struct ModTable(UnsafeCell<[ModEntry; MAX_MODS]>);
-// Written only by `capture_modules` (watchdog thread, or the exiting thread at DETACH); readers tolerate stale data.
-unsafe impl Sync for ModTable {}
-
-static MODS: ModTable = ModTable(UnsafeCell::new([ModEntry { base: 0, size: 0, name: [0; 20], len: 0 }; MAX_MODS]));
+// Faults may arrive while the watchdog refreshes this snapshot. Never wait for it.
+static MODS: Mutex<[ModEntry; MAX_MODS]> = Mutex::new([ModEntry { base: 0, size: 0, name: [0; 64], len: 0 }; MAX_MODS]);
 static MOD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-unsafe fn capture_modules() {
+pub(crate) unsafe fn capture_modules() {
     let proc = ffi::GetCurrentProcess();
     let mut handles = [ptr::null_mut::<c_void>(); MAX_MODS];
     let mut needed = 0u32;
@@ -211,12 +211,12 @@ unsafe fn capture_modules() {
         return;
     }
     let n = (needed as usize / 4).min(MAX_MODS);
-    let table = &mut *MODS.0.get();
+    let Ok(mut table) = MODS.try_lock() else { return };
     for (i, &h) in handles.iter().enumerate().take(n) {
         let mut info = ffi::ModuleInfo { base: 0, size: 0, entry: 0 };
         ffi::K32GetModuleInformation(proc, h, &mut info, 12);
-        let mut name = [0u8; 20];
-        let len = (ffi::K32GetModuleBaseNameA(proc, h, name.as_mut_ptr(), 20) as usize).min(20);
+        let mut name = [0u8; 64];
+        let len = (ffi::K32GetModuleBaseNameA(proc, h, name.as_mut_ptr(), 64) as usize).min(64);
         table[i] = ModEntry { base: info.base, size: info.size as usize, name, len };
     }
     MOD_COUNT.store(n, Ordering::Release);
@@ -227,9 +227,11 @@ struct Sym(usize);
 
 impl fmt::Display for Sym {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n = MOD_COUNT.load(Ordering::Acquire);
-        let table = unsafe { &*MODS.0.get() };
-        for e in &table[..n] {
+        if let Some((name, offset)) = events::early_module(self.0) {
+            return write!(f, "{}+0x{:X}", name, offset);
+        }
+        let Ok(table) = MODS.try_lock() else { return write!(f, "?") };
+        for e in &table[..MOD_COUNT.load(Ordering::Acquire)] {
             if self.0 >= e.base && self.0 < e.base + e.size {
                 let name = std::str::from_utf8(&e.name[..e.len]).unwrap_or("?");
                 return write!(f, "{}+0x{:X}", name, self.0 - e.base);
@@ -240,18 +242,32 @@ impl fmt::Display for Sym {
 }
 
 fn in_module(addr: usize) -> bool {
-    let n = MOD_COUNT.load(Ordering::Acquire);
-    let table = unsafe { &*MODS.0.get() };
-    table[..n].iter().any(|e| addr >= e.base && addr < e.base + e.size)
+    let Ok(table) = MODS.try_lock() else { return false };
+    table[..MOD_COUNT.load(Ordering::Acquire)].iter().any(|e| addr >= e.base && addr < e.base + e.size)
+}
+
+/// Menu rows may already have been freed by the game during shutdown.
+pub(crate) unsafe fn spinner_value(row:usize,opts:usize,count:i32)->Option<i32>{
+    if row<0x10000 {return None;}
+    let mut fields=[0u32;3];
+    let mut read=0;
+    if ffi::ReadProcessMemory(ffi::GetCurrentProcess(),row.checked_add(0x28)? as *const c_void,
+        fields.as_mut_ptr().cast(),12,&mut read)==0 || read!=12 || fields[1]!=count as u32 || fields[2] as usize!=opts {
+        return None;
+    }
+    Some(fields[0] as i32)
 }
 
 /// True when the bytes just before `v` look like a `call` instruction, i.e. `v` is a plausible return address.
 unsafe fn looks_like_return(v: usize) -> bool {
-    if v < 0x10008 || IsBadReadPtr((v - 8) as *const c_void, 8) != 0 {
+    // A module may already have unloaded during shutdown. Avoid probing stale stack candidates with IsBadReadPtr.
+    let mut bytes=[0u8;8];
+    let mut read=0;
+    if v < 0x10008 || ffi::ReadProcessMemory(ffi::GetCurrentProcess(),(v-8) as *const c_void,
+        bytes.as_mut_ptr().cast(),8,&mut read)==0 || read!=8 {
         return false;
     }
-    let p = (v - 8) as *const u8;
-    let b = |i: usize| *p.add(i);
+    let b = |i: usize| bytes[i];
     b(3) == 0xE8 // call rel32
         || (b(2) == 0xFF && b(3) == 0x15) // call [abs32]
         || (b(6) == 0xFF && (0xD0..=0xD7).contains(&b(7))) // call reg
@@ -275,14 +291,20 @@ unsafe fn read_stack(esp: usize, out: &mut [u8; STACK_BYTES]) -> usize {
     n
 }
 
-unsafe fn write_frames(f: &Out, stack: &[u8; STACK_BYTES], n: usize, max: usize) {
+/// Return-address candidates found on a stack copy. `loose` also lists module addresses that are not preceded by a
+/// `call` (marked with a space instead of `*`); the strict mode is enough for a hung window thread, the loose one is
+/// used at process exit, where the strict mode found nothing in the first test.
+unsafe fn write_frames(f: &Out, stack: &[u8; STACK_BYTES], n: usize, max: usize, loose: bool) {
     let mut shown = 0;
     let mut i = 0;
     while i + 4 <= n && shown < max {
         let v = u32::from_le_bytes([stack[i], stack[i + 1], stack[i + 2], stack[i + 3]]) as usize;
-        if in_module(v) && looks_like_return(v) {
-            out!(f, "    [esp+0x{:03X}] 0x{:08X}  {}\n", i, v, Sym(v));
-            shown += 1;
+        if in_module(v) {
+            let call = looks_like_return(v);
+            if call || loose {
+                out!(f, "   {}[esp+0x{:03X}] 0x{:08X}  {}\n", if call { '*' } else { ' ' }, i, v, Sym(v));
+                shown += 1;
+            }
         }
         i += 4;
     }
@@ -316,7 +338,7 @@ unsafe fn report_thread(f: &Out, label: &str, tid: u32) {
         "    EAX={:08X} EBX={:08X} ECX={:08X} EDX={:08X} ESI={:08X} EDI={:08X}\n",
         ctx.eax, ctx.ebx, ctx.ecx, ctx.edx, ctx.esi, ctx.edi
     );
-    write_frames(f, &stack, n, 28);
+    write_frames(f, &stack, n, 28, false);
 }
 
 fn mutex_state<T>(cell: &OnceLock<Mutex<T>>) -> &'static str {
@@ -397,6 +419,8 @@ unsafe fn report(f: &Out, window_tid: u32, probes: u32, count: u32, prev_cpu: &m
     let last_tid = LAST_ENTER_TID.load(Ordering::Relaxed);
     out!(f, "\n=== HANG #{}: window unresponsive for {} probes (tick {}) ===\n", count, probes, now);
     out!(f, "  window thread tid={}  last hook entered: {} ({} ms ago) on tid={}\n", window_tid, hook_name(id), age, last_tid);
+    events::incident(format_args!("[WATCHDOG] HANG #{count} hook={} age_ms={age}", hook_name(id)));
+    events::dump("HANG");
     write_mutexes(f);
     report_thread(f, "  WINDOW THREAD", window_tid);
     if last_tid != 0 && last_tid != window_tid {
@@ -404,7 +428,6 @@ unsafe fn report(f: &Out, window_tid: u32, probes: u32, count: u32, prev_cpu: &m
     }
     // Phase two may allocate; it comes after everything above is on disk.
     write_thread_cpu(f, prev_cpu);
-    log_debug(&format!("[WATCHDOG] hang #{} detected, details in bsr_watchdog.log", count));
 }
 
 // --- watchdog ------------------------------------------------------------------------------------------------------
@@ -441,7 +464,7 @@ pub(crate) fn start_watchdog() {
 unsafe fn watchdog_main() {
     let Some(f) = Out::open() else { return };
     capture_modules();
-    out!(&f, "\n=== watchdog started, pid={} ===\n", ffi::GetCurrentProcessId());
+    out!(&f, "\n=== watchdog started, pid={} === {}\n", ffi::GetCurrentProcessId(), events::Stamp);
     let mut modules_done = false;
     let mut fails = 0u32;
     let mut reports = 0u32;
@@ -449,6 +472,7 @@ unsafe fn watchdog_main() {
     let mut prev_cpu: Vec<(u32, u64)> = Vec::new();
     loop {
         thread::sleep(Duration::from_millis(500));
+        crate::sqrt_guard::report();
         if !modules_done && LAST_ENTER_TICK.load(Ordering::Relaxed) != 0 {
             // First race frame seen: every module the game uses is loaded by now.
             thread::sleep(Duration::from_millis(2000));
@@ -465,6 +489,7 @@ unsafe fn watchdog_main() {
         let ok = ffi::SendMessageTimeoutW(hwnd as *mut c_void, 0, 0, 0, 0x3, 1500, &mut res);
         if ok != 0 {
             if fails >= 3 {
+                events::incident(format_args!("[WATCHDOG] RECOVERED probes={fails}"));
                 out!(&f, "  window answers again after {} failed probes\n", fails);
             }
             fails = 0;
@@ -488,6 +513,7 @@ unsafe fn watchdog_main() {
 /// Called from `DllMain(DLL_PROCESS_DETACH)` when the whole process is ending: logs who is calling `ExitProcess`.
 pub(crate) unsafe fn on_process_exit() {
     let Some(f) = Out::open() else { return };
+    out!(&f, "\n{}\n", events::Stamp);
     let mut esp: usize;
     std::arch::asm!("mov {}, esp", out(reg) esp);
     let id = LAST_ENTER_ID.load(Ordering::Relaxed);
@@ -502,5 +528,6 @@ pub(crate) unsafe fn on_process_exit() {
     );
     let mut stack = [0u8; STACK_BYTES];
     let n = read_stack(esp, &mut stack);
-    write_frames(&f, &stack, n, 28);
+    out!(&f, "  stack bytes read: {}, modules known: {}\n", n, MOD_COUNT.load(Ordering::Acquire));
+    write_frames(&f, &stack, n, 40, true);
 }
