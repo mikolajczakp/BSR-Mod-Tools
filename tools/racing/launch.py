@@ -21,6 +21,11 @@ def bandit_profile(value):
     return {'A': b'A', 'C': b'C', 'JUNIOR': b'1'}.get(value, b'B')
 
 BUILD = '6f3d116277fee84c2afbb6eee6f88e440a9cd1dfe1cc1a7d1f7ebbdce8a5d86b'
+stamp = HERE/'ea-build.sha256'
+if stamp.is_file():
+    BUILD = stamp.read_text('ascii').strip()
+    if not re.fullmatch('[a-f0-9]{64}', BUILD):
+        raise ValueError('Early Access build')
 TAGS = {}
 SEASONS = ('Wiosna','Lato','Jesień','Zima')
 DAYS = ('Dzień','Wieczór')

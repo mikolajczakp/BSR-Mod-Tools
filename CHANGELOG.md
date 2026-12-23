@@ -1,5 +1,9 @@
 # Changelog
 
+## Early Access 11A
+
+- Added Install.cmd, local x86 build, isolated launcher, OEM grids, EA_Loop and Polish setup guide.
+
 ## Unreleased
 
 ### 10A.4 source preview

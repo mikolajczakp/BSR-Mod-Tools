@@ -119,7 +119,7 @@ def main():
     if min(args.cache_mib,args.live_mib)<1:parser.error('Budżet musi być dodatni')
     logging.basicConfig(filename=LAB/'library.log',level=logging.INFO,format='%(asctime)s %(message)s')
     configure(LAB)
-    if L.digest(P.DLL)!=P.BUILD or L.digest(P.ROOT/P.EXE)!='97eacacb88f12d6cd88d827ebe626087b1b9d45eee20529103cdd89f2ed9f118':
+    if L.digest(P.DLL)!=P.BUILD or L.digest(P.ROOT/P.EXE) not in ('97eacacb88f12d6cd88d827ebe626087b1b9d45eee20529103cdd89f2ed9f118','80896593e00be6147208f5a8995a06a1da1e2651761126c18c841a8c1132bbc7'):
         raise ValueError('Niezgodna wersja DLL lub EXE')
     lock=L.cache()
     with lock.lock(),closing(S.Store(LAB/'worlds.sqlite',args.cache_mib*MiB)) as db:

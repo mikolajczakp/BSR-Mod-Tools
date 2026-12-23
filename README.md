@@ -1,10 +1,10 @@
-# BSR Mod Tools
+# BSR Mod Tools • Early Access 11A
 
-**10A.4 · Windows source preview** — [Download ZIP](https://github.com/mikolajczakp/BSR-Mod-Tools/archive/refs/heads/preview-10a4.zip)
+**[Pobierz ZIP](https://github.com/mikolajczakp/BSR-Mod-Tools/archive/refs/heads/preview-10a4.zip) · [Instalacja krok po kroku](INSTALL.md) · [Zgłoś błąd](https://github.com/mikolajczakp/BSR-Mod-Tools/issues/new)**
 
-**PL** To wersja źródłowa. Rozpakuj jako `BSR_ModTools`. Skrypt `build-preview.cmd` kompiluje i testuje bibliotekę x86. Nie zmienia instalacji gry. Pełny tryb Championship wymaga przygotowanego środowiska 5X2. Instalator dla czystej gry jest jeszcze w przygotowaniu.
+Windows x64, własny BSR 1.11 B, Python 3.12 x64, Build Tools C++ z Windows SDK i Rust MSVC. Rozpakuj ZIP, uruchom **Install.cmd** i wskaż folder gry. Po instalacji korzystaj z **BSR Launcher.cmd** w folderze docelowym.
 
-**EN** This branch contains the source for the track editor, launcher and expanded championships. Run `build-preview.cmd` on Windows with Rust, the i686 MSVC target, Visual Studio C++ Build Tools and Windows SDK installed. It builds and tests the proxy without installing it. The installation instructions below cover the base mod only.
+This Early Access installer builds locally from source. It needs your own game and does not include Re-Volt assets. See [INSTALL.md](INSTALL.md) for requirements. Older manual setup notes below apply to the base mod only.
 
 ### Championship preview
 

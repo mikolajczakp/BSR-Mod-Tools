@@ -32,6 +32,8 @@ def command(game):
     env.pop('BSR_DIRECT_PLAY', None)
     if game:
         env.update(ENV)
+        if (LAB/'ea-build.sha256').is_file():
+            env.update(BSR_GARAGE='0', BSR_BANDIT='0')
         try:
             values = Settings().values
         except (OSError, ValueError):
